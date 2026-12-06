@@ -607,6 +607,9 @@ struct Analysis<'a> {
     null_tests: HashMap<String, (String, bool)>,
     /// Realloc results, each with the root the realloc replaces; see `build`.
     realloc_links: HashMap<String, String>,
+    /// Registers loaded from a heap field that a callee may have changed, each with the
+    /// register this function stored there; see `build`.
+    maybe_replaced: HashMap<String, String>,
     /// Predecessor block indices of each block.
     preds: Vec<Vec<usize>>,
     live_after: Vec<Vec<HashSet<String>>>,
@@ -814,15 +817,21 @@ impl<'a> Analysis<'a> {
         // another register can be written behind the checker's back, so that slot is not
         // followed either.
         let passed_on = registers_passed_on(func);
-        let mut unique_slot_value: HashMap<String, Option<String>> = HashMap::new();
+        let mut unique_slot_value: HashMap<&str, Option<&str>> = HashMap::new();
         for (val, dest) in pointer_stores(func) {
-            let entry = unique_slot_value
-                .entry(dest.to_string())
-                .or_insert_with(|| Some(val.to_string()));
-            if entry.as_deref() != Some(val) {
+            let entry = unique_slot_value.entry(dest).or_insert(Some(val));
+            if *entry != Some(val) {
                 *entry = None;
             }
         }
+        let followed_slots: HashMap<&str, &str> = unique_slot_value
+            .into_iter()
+            .filter(|(slot, _)| {
+                roots.get(*slot).map(|ri| ri.kind) == Some(RootKind::StackAlloca)
+                    && !passed_on.contains(slot)
+            })
+            .filter_map(|(slot, val)| Some((slot, val?)))
+            .collect();
 
         // A pointer loaded from a followed slot is an exact copy of the one register that slot
         // receives. `slot_copies` maps the result of each such load to that register.
@@ -838,16 +847,29 @@ impl<'a> Analysis<'a> {
             else {
                 continue;
             };
-            let is_stack_slot = roots
-                .get(ptr)
-                .map(|ri| ri.kind == RootKind::StackAlloca)
-                .unwrap_or(false);
-            let is_private = !passed_on.contains(ptr.as_str());
-            if let Some(Some(v)) = unique_slot_value.get(ptr)
-                && is_stack_slot
-                && is_private
-            {
-                slot_copies.insert(res.as_str(), v.as_str());
+            if let Some(v) = followed_slots.get(ptr.as_str()) {
+                slot_copies.insert(res.as_str(), *v);
+            }
+        }
+
+        // A pointer loaded from a field of an owned heap object is an exact copy of the register
+        // last stored there, while nothing can have written the field since. Such a load can
+        // name the object of another field, so this grows until a pass finds no more loads.
+        let clobbered_loads = loop {
+            let known = slot_copies.len();
+            let found = HeapFields::new(func, &roots, callees, opts, &slot_copies, &followed_slots)
+                .loads(&succs);
+            slot_copies.extend(found.exact);
+            if slot_copies.len() == known {
+                break found.clobbered;
+            }
+        };
+
+        // Every register that holds a clobbered load: the load itself, or an exact copy of it.
+        let mut maybe_replaced: HashMap<String, String> = HashMap::new();
+        for reg in clobbered_loads.keys().chain(slot_copies.keys()) {
+            if let Some(stored) = clobbered_loads.get(copied_register(&slot_copies, reg)) {
+                maybe_replaced.insert(reg.to_string(), stored.to_string());
             }
         }
 
@@ -870,7 +892,7 @@ impl<'a> Analysis<'a> {
                         } => slot_copies
                             .get(res.as_str())
                             .and_then(|v| prov.get(*v).cloned()),
-                        InstKind::GetElementPtr { base, indices } => prov.get(base).map(|p| {
+                        InstKind::GetElementPtr { base, indices, .. } => prov.get(base).map(|p| {
                             let mut np = p.clone();
                             if inst.meta.shared || inst.meta.readonly {
                                 np.readonly = true;
@@ -1049,6 +1071,7 @@ impl<'a> Analysis<'a> {
             let transfer = Transfer {
                 prov: &prov,
                 roots: &roots,
+                maybe_replaced: &maybe_replaced,
                 callees,
                 opts,
             };
@@ -1104,6 +1127,7 @@ impl<'a> Analysis<'a> {
             use_spans,
             null_tests,
             realloc_links,
+            maybe_replaced,
             preds,
             live_after,
             init_state,
@@ -1120,6 +1144,7 @@ impl<'a> Analysis<'a> {
         let transfer = Transfer {
             prov: &self.prov,
             roots: &self.roots,
+            maybe_replaced: &self.maybe_replaced,
             callees: self.callees,
             opts,
         };
@@ -1687,6 +1712,7 @@ impl<'a> Analysis<'a> {
 struct Transfer<'a> {
     prov: &'a HashMap<String, Provenance>,
     roots: &'a BTreeMap<String, RootInfo>,
+    maybe_replaced: &'a HashMap<String, String>,
     callees: &'a HashMap<String, CalleeSummary>,
     opts: &'a CheckOptions,
 }
@@ -1781,6 +1807,12 @@ impl Transfer<'_> {
                             continue;
                         }
                     };
+                    // `init(obj); free(obj->buf);`: the field still holds what this function
+                    // stored, or the callee replaced that and had to release it. The stored
+                    // pointer does not leak either way, and may or may not be freed here.
+                    if let Some(stored) = self.maybe_replaced.get(&arg.value) {
+                        self.escape(stored, false, state);
+                    }
                     let Some(p) = self.prov.get(&arg.value) else {
                         continue;
                     };
@@ -2507,6 +2539,344 @@ fn copied_register<'a>(slot_copies: &HashMap<&'a str, &'a str>, reg: &'a str) ->
         cur = source;
     }
     cur
+}
+
+/// One `getelementptr` of an address: the type its indices step through, and the indices.
+type GepStep<'a> = (&'a str, &'a [String]);
+
+/// A place in memory: a root, and the constant `getelementptr` steps from the root to the place
+/// (`None` when some index is not a constant).
+struct Address<'a> {
+    root: &'a str,
+    path: Option<Vec<GepStep<'a>>>,
+}
+
+impl Address<'_> {
+    /// Whether an access to `self` can touch the field at `path` of the same root. Only two
+    /// members of one struct, or two elements of one pointer array, are known to be apart:
+    /// different types can put the same index at different offsets, and an access at a byte
+    /// offset can be wider than the distance to the next one.
+    fn may_overlap(&self, path: &[GepStep]) -> bool {
+        let Some(own) = &self.path else { return true };
+        let (Some((own_last, own_outer)), Some((last, outer))) =
+            (own.split_last(), path.split_last())
+        else {
+            return true;
+        };
+        let (ty, indices) = own_last;
+        // A third index steps into the member, which may be an array of bytes.
+        let steps_by_member = match indices.len() {
+            1 => *ty == "ptr",
+            2 => ty.starts_with('%') || ty.starts_with('{'),
+            _ => false,
+        };
+        let apart = own_outer == outer
+            && *ty == last.0
+            && steps_by_member
+            && indices.len() == last.1.len()
+            && *indices != last.1;
+        !apart
+    }
+}
+
+/// What a field of an owned heap object holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FieldValue<'a> {
+    /// The register last stored in the field by this function.
+    stored: &'a str,
+    /// A callee may have stored something else since.
+    clobbered: bool,
+}
+
+/// What each field of an owned heap object holds, by the object and the path to the field.
+type FieldValues<'a> = BTreeMap<(&'a str, Vec<GepStep<'a>>), FieldValue<'a>>;
+
+/// The loads of fields of owned heap objects, each with the register last stored in the field.
+#[derive(Default)]
+struct FieldLoads<'a> {
+    /// The load yields exactly that register.
+    exact: HashMap<&'a str, &'a str>,
+    /// A callee may have stored something else in the field since.
+    clobbered: HashMap<&'a str, &'a str>,
+}
+
+/// Opcodes without an `InstKind` of their own that write memory.
+const ATOMIC_WRITE_OPCODES: [&str; 2] = ["atomicrmw", "cmpxchg"];
+
+/// Follows pointers stored in fields of owned heap objects (`obj->buf = p; ... obj->buf`).
+struct HeapFields<'a, 'c> {
+    func: &'a Function,
+    roots: &'c BTreeMap<String, RootInfo>,
+    callees: &'a HashMap<String, CalleeSummary>,
+    opts: &'c CheckOptions,
+    /// Loads already known to be an exact copy of a register.
+    copies: &'c HashMap<&'a str, &'a str>,
+    /// The instruction that defines each register.
+    defs: HashMap<&'a str, &'a InstKind>,
+    /// Roots that can be reached through a pointer `address` does not resolve.
+    captured: HashSet<&'a str>,
+}
+
+impl<'a, 'c> HeapFields<'a, 'c> {
+    fn new(
+        func: &'a Function,
+        roots: &'c BTreeMap<String, RootInfo>,
+        callees: &'a HashMap<String, CalleeSummary>,
+        opts: &'c CheckOptions,
+        copies: &'c HashMap<&'a str, &'a str>,
+        followed_slots: &HashMap<&'a str, &'a str>,
+    ) -> Self {
+        let defs = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|i| Some((i.result.as_deref()?, &i.kind)))
+            .collect();
+        let mut fields = Self {
+            func,
+            roots,
+            callees,
+            opts,
+            copies,
+            defs,
+            captured: HashSet::new(),
+        };
+
+        // Whether an object is captured does not depend on the program point: one that is
+        // captured anywhere counts as captured everywhere.
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let captured: Vec<&'a str> = match &inst.kind {
+                InstKind::Load { .. }
+                | InstKind::GetElementPtr { .. }
+                | InstKind::BitCast {
+                    dst_is_ptr: true, ..
+                }
+                | InstKind::PtrNullCmp { .. } => continue,
+                InstKind::Other { opcode, .. } if opcode == "icmp" => continue,
+                InstKind::Store { ptr, .. } if followed_slots.contains_key(ptr.as_str()) => {
+                    continue;
+                }
+                InstKind::Store { val, .. } => vec![val.as_str()],
+                InstKind::Call {
+                    callee,
+                    is_asm,
+                    args,
+                    attrs,
+                    ..
+                } => {
+                    let site = CallSite::new(callee, callees, *is_asm, attrs, opts);
+                    args.iter()
+                        .enumerate()
+                        .filter(|(idx, arg)| {
+                            let is_freed = site.effect(*idx, arg) == ArgEffect::Free;
+                            !is_freed && site.may_capture(*idx, arg)
+                        })
+                        .map(|(_, arg)| arg.value.as_str())
+                        .collect()
+                }
+                _ => inst.used_values(),
+            };
+            let found: Vec<&'a str> = captured
+                .into_iter()
+                .filter_map(|reg| fields.address(reg).map(|a| a.root))
+                .collect();
+            fields.captured.extend(found);
+        }
+        fields
+    }
+
+    /// The place `reg` points to, when `getelementptr`s, casts and exact copies lead from a root
+    /// to `reg`. A pointer from a `phi`, a `select` or any other load does not resolve.
+    fn address(&self, reg: &'a str) -> Option<Address<'a>> {
+        let mut cur = reg;
+        let mut path: Option<Vec<GepStep<'a>>> = Some(Vec::new());
+
+        // Each step goes to an earlier definition, so a longer walk is malformed IR.
+        for _ in 0..=self.defs.len() {
+            cur = copied_register(self.copies, cur);
+            if self.roots.contains_key(cur) {
+                if let Some(p) = &mut path {
+                    p.reverse();
+                }
+                return Some(Address { root: cur, path });
+            }
+            match *self.defs.get(cur)? {
+                InstKind::GetElementPtr {
+                    source_ty,
+                    base,
+                    indices,
+                } => {
+                    if constant_index_path(indices).is_none() {
+                        path = None;
+                    }
+                    if let Some(p) = &mut path {
+                        p.push((source_ty.as_str(), indices.as_slice()));
+                    }
+                    cur = base;
+                }
+                InstKind::BitCast {
+                    src,
+                    dst_is_ptr: true,
+                    ..
+                } => cur = src,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Every load of a field this function stored a register in.
+    ///
+    /// The register cannot have been assigned anew since the store: a field is known at a load
+    /// only when every path to the load stored that register, so the register's one definition
+    /// dominates the load.
+    fn loads(&self, succs: &[Vec<usize>]) -> FieldLoads<'a> {
+        let blocks = &self.func.blocks;
+        let mut in_values: Vec<Option<FieldValues<'a>>> = vec![None; blocks.len()];
+        let mut worklist: VecDeque<usize> = VecDeque::new();
+        if !blocks.is_empty() {
+            in_values[0] = Some(FieldValues::new());
+            worklist.push_back(0);
+        }
+        // A join only ever removes fields or marks them clobbered, so this ends.
+        while let Some(bi) = worklist.pop_front() {
+            let Some(mut values) = in_values[bi].clone() else {
+                continue;
+            };
+            for inst in &blocks[bi].instructions {
+                self.apply(inst, &mut values);
+            }
+            for &si in &succs[bi] {
+                let mut merged = values.clone();
+                if let Some(existing) = &in_values[si] {
+                    merged.retain(|field, val| match existing.get(field) {
+                        Some(other) if other.stored == val.stored => {
+                            val.clobbered |= other.clobbered;
+                            true
+                        }
+                        _ => false,
+                    });
+                }
+                if in_values[si].as_ref() != Some(&merged) {
+                    in_values[si] = Some(merged);
+                    worklist.push_back(si);
+                }
+            }
+        }
+
+        let mut loads = FieldLoads::default();
+        for (blk, values) in blocks.iter().zip(in_values) {
+            let Some(mut values) = values else { continue };
+            for inst in &blk.instructions {
+                if let (
+                    Some(res),
+                    InstKind::Load {
+                        ptr,
+                        loads_ptr: true,
+                    },
+                ) = (&inst.result, &inst.kind)
+                    && let Some(Address {
+                        root,
+                        path: Some(path),
+                    }) = self.address(ptr)
+                    && let Some(val) = values.get(&(root, path))
+                {
+                    let found = if val.clobbered {
+                        &mut loads.clobbered
+                    } else {
+                        &mut loads.exact
+                    };
+                    found.insert(res.as_str(), val.stored);
+                }
+                self.apply(inst, &mut values);
+            }
+        }
+        loads
+    }
+
+    /// Advance `values` across `inst`.
+    fn apply(&self, inst: &'a Instruction, values: &mut FieldValues<'a>) {
+        match &inst.kind {
+            InstKind::Store {
+                val,
+                val_is_ptr,
+                ptr,
+            } => {
+                let Some(dest) = self.address(ptr) else {
+                    values.clear();
+                    return;
+                };
+                if !is_heap_root(self.roots, dest.root) {
+                    values.retain(|(obj, _), _| !self.may_write(Some(dest.root), obj));
+                    return;
+                }
+                values.retain(|(root, path), _| *root != dest.root || !dest.may_overlap(path));
+                if *val_is_ptr
+                    && val.starts_with('%')
+                    && let Some(path) = dest.path
+                {
+                    let value = FieldValue {
+                        stored: val,
+                        clobbered: false,
+                    };
+                    values.insert((dest.root, path), value);
+                }
+            }
+            InstKind::Call {
+                callee,
+                is_asm,
+                args,
+                attrs,
+                ..
+            } => {
+                let site = CallSite::new(callee, self.callees, *is_asm, attrs, self.opts);
+                for (arg, effect) in site.effects(args) {
+                    let root = self.address(&arg.value).map(|a| a.root);
+                    match effect {
+                        ArgEffect::Free | ArgEffect::Move => {
+                            values.retain(|(obj, _), _| !self.may_write(root, obj));
+                        }
+                        ArgEffect::Read if !*is_asm => {}
+                        ArgEffect::Read | ArgEffect::Write => self.clobber(root, values),
+                    }
+                }
+
+                // Any other function can write whatever it can reach.
+                let writes_only_args = callee.starts_with(LLVM_INTRINSIC_PREFIX)
+                    || KNOWN_ALLOCATORS.contains(&callee.as_str())
+                    || KNOWN_DEALLOCATORS.contains(&callee.as_str());
+                if !writes_only_args {
+                    self.clobber(None, values);
+                }
+            }
+            InstKind::Other { opcode, .. } if ATOMIC_WRITE_OPCODES.contains(&opcode.as_str()) => {
+                values.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// Mark the fields that a callee given a pointer to `root`, or one that does not resolve
+    /// (`None`), can have changed.
+    fn clobber(&self, root: Option<&str>, values: &mut FieldValues<'a>) {
+        for ((obj, _), value) in values.iter_mut() {
+            if self.may_write(root, obj) {
+                value.clobbered = true;
+            }
+        }
+    }
+
+    /// Whether memory written through a pointer to `root` (`None`: one that does not resolve)
+    /// can belong to the heap object `obj`.
+    fn may_write(&self, root: Option<&str>, obj: &str) -> bool {
+        match root.and_then(|r| self.roots.get(r)).map(|ri| ri.kind) {
+            Some(RootKind::HeapAlloc) => root == Some(obj),
+            Some(RootKind::StackAlloca) => false,
+            // A parameter, a global or an unknown pointer reaches the object only if the
+            // object's address got out.
+            _ => self.captured.contains(obj),
+        }
+    }
 }
 
 /// Spelling of the null pointer constant as an instruction operand.

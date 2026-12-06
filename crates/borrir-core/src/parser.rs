@@ -707,7 +707,24 @@ fn parse_gep(rhs: &str) -> InstKind {
         .skip(2)
         .filter_map(|p| extract_operand_value(p))
         .collect();
-    InstKind::GetElementPtr { base, indices }
+    InstKind::GetElementPtr {
+        source_ty: parts.first().map(|p| gep_source_ty(p)).unwrap_or_default(),
+        base,
+        indices,
+    }
+}
+
+/// The type in the first operand of a `getelementptr`, without the opcode and its flags.
+fn gep_source_ty(first: &str) -> String {
+    const FLAGS: [&str; 4] = ["getelementptr", "inbounds", "nuw", "nusw"];
+    let mut rest = first.trim();
+    while let Some((word, tail)) = rest.split_once(' ') {
+        if !FLAGS.contains(&word) {
+            break;
+        }
+        rest = tail.trim_start();
+    }
+    rest.to_string()
 }
 
 fn parse_cast(rhs: &str) -> InstKind {

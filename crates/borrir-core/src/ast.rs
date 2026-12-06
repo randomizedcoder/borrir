@@ -115,6 +115,8 @@ pub enum InstKind {
         ptr: String,
     },
     GetElementPtr {
+        /// Type the indices step through (`%struct.s`, `i8`, `[4 x ptr]`).
+        source_ty: String,
         base: String,
         indices: Vec<String>,
     },
@@ -200,7 +202,7 @@ impl Instruction {
                 push_reg(&mut out, val);
                 push_reg(&mut out, ptr);
             }
-            InstKind::GetElementPtr { base, indices } => {
+            InstKind::GetElementPtr { base, indices, .. } => {
                 push_reg(&mut out, base);
                 for idx in indices {
                     push_reg(&mut out, idx);
