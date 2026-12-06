@@ -2195,6 +2195,349 @@ j:
     }
 
     #[test]
+    fn merged_free_table() {
+        // Tests that a pointer merged by a `phi` is judged by what each incoming edge puts in it:
+        // a root freed on an edge that brings another pointer is not freed through the `phi`.
+        // Each case checks one function and compares the exact list of diagnostic codes.
+        run_table(&[
+            Case {
+                description: "a replaced pointer is freed where the paths meet",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %m
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+m:
+  %p = phi ptr [ %a, %entry ], [ %b, %grow ]
+  call void @free(ptr %p)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a replaced pointer is used, then freed, in a later block",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %m
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+m:
+  %p = phi ptr [ %a, %entry ], [ %b, %grow ]
+  br i1 %d, label %x, label %y
+x:
+  store i8 1, ptr %p
+  br label %y
+y:
+  %q = getelementptr i8, ptr %p, i64 1
+  %v = load i8, ptr %q
+  call void @free(ptr %p)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a freed pointer is replaced with null",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %drop, label %m
+drop:
+  call void @free(ptr %a)
+  br label %m
+m:
+  %p = phi ptr [ %a, %entry ], [ null, %drop ]
+  call void @free(ptr %p)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a replaced pointer is replaced again",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %m
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+m:
+  %p = phi ptr [ %a, %entry ], [ %b, %grow ]
+  br i1 %d, label %grow2, label %m2
+grow2:
+  call void @free(ptr %p)
+  %e = call noalias ptr @malloc(i64 32)
+  br label %m2
+m2:
+  %q = phi ptr [ %p, %m ], [ %e, %grow2 ]
+  call void @free(ptr %q)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a loop replaces the pointer on each iteration",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br label %loop
+loop:
+  %p = phi ptr [ %a, %entry ], [ %b, %loop ]
+  call void @free(ptr %p)
+  %b = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %loop, label %out
+out:
+  call void @free(ptr %b)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "one path frees the pointer and does not replace it",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %other
+grow:
+  call void @free(ptr %a)
+  br label %m
+other:
+  %b = call noalias ptr @malloc(i64 16)
+  call void @free(ptr %a)
+  br label %m
+m:
+  %p = phi ptr [ %a, %grow ], [ %b, %other ]
+  call void @free(ptr %p)
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
+                description: "the merged pointer is freed twice",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %m
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+m:
+  %p = phi ptr [ %a, %entry ], [ %b, %grow ]
+  call void @free(ptr %p)
+  call void @free(ptr %p)
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
+                description: "the merged pointer is freed on one path, then on both",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %m
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+m:
+  %p = phi ptr [ %a, %entry ], [ %b, %grow ]
+  br i1 %d, label %x, label %y
+x:
+  call void @free(ptr %p)
+  br label %y
+y:
+  call void @free(ptr %p)
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
+                description: "the old pointer is freed after the merged one",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %m
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+m:
+  %p = phi ptr [ %a, %entry ], [ %b, %grow ]
+  call void @free(ptr %p)
+  call void @free(ptr %a)
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
+                description: "the old pointer, not the merged one, is used after the merge",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %m
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+m:
+  %p = phi ptr [ %a, %entry ], [ %b, %grow ]
+  store i8 1, ptr %a
+  call void @free(ptr %p)
+  ret void
+}
+"#,
+                expected: &["E0008"],
+            },
+            Case {
+                description: "the old pointer is freed after the merge, then the merged one",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %m
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+m:
+  %p = phi ptr [ %a, %entry ], [ %b, %grow ]
+  call void @free(ptr %a)
+  call void @free(ptr %p)
+  ret void
+}
+"#,
+                expected: &["E0002", "E0002"],
+            },
+            Case {
+                description: "the merged pointer is used after it is freed",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %m
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+m:
+  %p = phi ptr [ %a, %entry ], [ %b, %grow ]
+  call void @free(ptr %p)
+  store i8 1, ptr %p
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
+                description: "a loop frees the same pointer on each iteration",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br label %loop
+loop:
+  %p = phi ptr [ %a, %entry ], [ %p, %loop ]
+  call void @free(ptr %p)
+  br i1 %c, label %loop, label %out
+out:
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
+                description: "a loop frees a merged pointer that only one path replaces",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, i1 %d) {
+entry:
+  %a = call noalias ptr @malloc(i64 8)
+  br i1 %c, label %grow, label %m
+grow:
+  call void @free(ptr %a)
+  %b = call noalias ptr @malloc(i64 16)
+  br label %m
+m:
+  %p = phi ptr [ %a, %entry ], [ %b, %grow ], [ %p, %m ]
+  call void @free(ptr %p)
+  br i1 %d, label %m, label %out
+out:
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+        ]);
+    }
+
+    #[test]
     fn slot_null_test_table() {
         // Tests that a NULL test of a pointer loaded from a single-assignment stack slot decides
         // the allocation stored in that slot, the way clang -O0 spells `if (!p)`. Each case

@@ -1073,7 +1073,7 @@ impl<'a> Analysis<'a> {
                 // start state can change an edge while the end state stays the same, so
                 // every visit of the block refreshes its successors.
                 for &si in &succs[bi] {
-                    let edge_state = refine_null_edge(
+                    let mut edge_state = refine_null_edge(
                         &func.blocks[bi],
                         &func.blocks[si].label,
                         &null_tests,
@@ -1081,6 +1081,13 @@ impl<'a> Analysis<'a> {
                         &transfer,
                         &in_state,
                         &state,
+                    );
+                    enter_phis(
+                        &func.blocks[bi].label,
+                        &func.blocks[si],
+                        &prov,
+                        &derived_from,
+                        &mut edge_state,
                     );
                     let merged = match &in_states[si] {
                         None => edge_state,
@@ -1152,6 +1159,7 @@ impl<'a> Analysis<'a> {
                     roots: &self.roots,
                     use_spans: &self.use_spans,
                     state: &state,
+                    derived_from: &self.derived_from,
                     active_loans: &active_loans,
                     blk_label: &blk.label,
                 };
@@ -1785,7 +1793,7 @@ impl Transfer<'_> {
                         continue;
                     };
                     for root in &p.roots {
-                        state.insert(root.clone(), update.clone());
+                        consume(root, &update, state);
                     }
                 }
                 if let Some(res) = &inst.result
@@ -1923,6 +1931,7 @@ struct Checker<'a> {
     roots: &'a BTreeMap<String, RootInfo>,
     use_spans: &'a HashMap<String, Span>,
     state: &'a BTreeMap<String, OwnState>,
+    derived_from: &'a HashMap<&'a str, &'a str>,
     active_loans: &'a [Loan],
     blk_label: &'a str,
 }
@@ -1931,7 +1940,7 @@ impl Checker<'_> {
     fn readable(&self, ptr: &str, span: &Span, report: &mut Report) {
         let Some(p) = self.prov.get(ptr) else { return };
         for root in &p.roots {
-            let Some(st) = self.state.get(root) else {
+            let Some(st) = state_through(ptr, root, self.derived_from, self.state) else {
                 continue;
             };
             match st {
@@ -2115,7 +2124,7 @@ impl Checker<'_> {
     fn freeable(&self, ptr: &str, callee: &str, span: &Span, report: &mut Report) {
         let Some(p) = self.prov.get(ptr) else { return };
         for root in &p.roots {
-            if let Some(st) = self.state.get(root) {
+            if let Some(st) = state_through(ptr, root, self.derived_from, self.state) {
                 match st {
                     OwnState::Freed { at, by } => {
                         report.push(
@@ -2637,6 +2646,110 @@ fn refine_null_edge(
         out.insert(old.clone(), before);
     }
     out
+}
+
+/// Key of the ownership state, next to the roots' own keys, for the state of `root` on the paths
+/// that put `root` in the pointer `phi`.
+///
+/// After `if (c) { free(p); p = malloc(n); }` the old allocation is freed on one path, but not on
+/// the path where the merged pointer still is that allocation. The root's own entry joins both
+/// paths; this one only joins the second kind.
+fn phi_key(phi: &str, root: &str) -> String {
+    format!("{phi} holding {root}")
+}
+
+/// The state of `root` as an access through `ptr` sees it: when `ptr` is a `phi`, or is derived
+/// from one, only the paths that put `root` in that `phi` count.
+fn state_through<'s>(
+    ptr: &str,
+    root: &str,
+    derived_from: &HashMap<&str, &str>,
+    state: &'s BTreeMap<String, OwnState>,
+) -> Option<&'s OwnState> {
+    let consumed = |st: &OwnState| {
+        matches!(
+            st,
+            OwnState::Freed { .. }
+                | OwnState::MaybeFreed { .. }
+                | OwnState::Moved { .. }
+                | OwnState::MaybeMoved { .. }
+        )
+    };
+    let own = state.get(root)?;
+    if !consumed(own) {
+        return Some(own);
+    }
+
+    // The entry for the phi only clears the root. A root consumed on those paths is reported by
+    // its own state, which also knows whether every path consumed it.
+    //
+    // Each step goes to an earlier definition, so a longer walk is malformed IR.
+    let mut cur = ptr;
+    for _ in 0..=derived_from.len() {
+        if let Some(through_phi) = state.get(&phi_key(cur, root)) {
+            return Some(if consumed(through_phi) {
+                own
+            } else {
+                through_phi
+            });
+        }
+        match derived_from.get(cur) {
+            Some(&base) => cur = base,
+            None => break,
+        }
+    }
+    Some(own)
+}
+
+/// Record in `state`, carried along the edge from the block `pred` to `blk`, what that edge puts
+/// in each pointer `phi` of `blk`. A root the edge does not put in the `phi` gets no entry, so
+/// that joining the edges leaves this one out for that root.
+fn enter_phis(
+    pred: &str,
+    blk: &BasicBlock,
+    prov: &HashMap<String, Provenance>,
+    derived_from: &HashMap<&str, &str>,
+    state: &mut BTreeMap<String, OwnState>,
+) {
+    // Phis take their values at the same time, so all of them are read before any is written.
+    let mut entries: Vec<(String, Option<OwnState>)> = Vec::new();
+    for inst in &blk.instructions {
+        let InstKind::Phi {
+            is_ptr: true,
+            incoming,
+        } = &inst.kind
+        else {
+            continue;
+        };
+        let Some(res) = &inst.result else { continue };
+        let Some(merged) = prov.get(res) else {
+            continue;
+        };
+        let val = incoming.iter().find(|(_, l)| l == pred).map(|(v, _)| v);
+        for root in &merged.roots {
+            let entry = val
+                .filter(|v| prov.get(*v).is_some_and(|p| p.roots.contains(root)))
+                .and_then(|v| state_through(v, root, derived_from, state).cloned());
+            entries.push((phi_key(res, root), entry));
+        }
+    }
+    for (key, entry) in entries {
+        match entry {
+            Some(st) => state.insert(key, st),
+            None => state.remove(&key),
+        };
+    }
+}
+
+/// Set `root`, which a call just freed or took, to `update`, also as seen through every `phi`.
+fn consume(root: &str, update: &OwnState, state: &mut BTreeMap<String, OwnState>) {
+    state.insert(root.to_string(), update.clone());
+    let through_phi = phi_key("", root);
+    for (key, st) in state.iter_mut() {
+        if key.ends_with(&through_phi) {
+            *st = update.clone();
+        }
+    }
 }
 
 fn collect_cfg_edges(func: &Function) -> Vec<CfgEdge> {
