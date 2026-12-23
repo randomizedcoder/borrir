@@ -12,19 +12,19 @@ with a reason.
 
 ## Item status
 
-| Item | What                                                          | Status      | Branch                | PR  | Notes                                                  |
-| ---- | ------------------------------------------------------------- | ----------- | --------------------- | --- | ------------------------------------------------------ |
-| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo        | —                     | —   | first item; enables the rest                           |
-| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review   | `kernel-err-bands`    | #4  | PR open; netlink scan measured, see 2026-12-22 log     |
-| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review   | `kernel-slot-handoff` | #5  | PR open; see 2026-12-23 log                                           |
-| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-progress | `kernel-frees-through` | —   | fix + tests on the branch; see 2026-12-23 log                         |
-| K2c  | same-module frees hop (`destroy` → inner free)                | todo        | —                     | —   | decide after K2b; may stay a harness-rules concern     |
-| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | reproduced  | —                     | —   | probe `guard.c`; false E0007 confirmed 2026-12-22      |
-| K4   | W0001 only when the synthesized pointer is dereferenced       | reproduced  | —                     | —   | probe `w0001.c`; 4 warnings, none dereferenced         |
-| K5   | E0005 families (setup-object, list backlink)                  | todo        | —                     | —   | collect fresh reproducers first                        |
-| K6   | E0003/E0004/E0006 aggregate idioms                            | todo        | —                     | —   | reconcile against `feat/c-ownership-refinements` first |
-| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo        | —                     | —   | after K1–K3                                            |
-| S3   | clippy in CI                                                  | todo        | —                     | —   | any time                                               |
+| Item | What                                                          | Status      | Branch                 | PR  | Notes                                                  |
+| ---- | ------------------------------------------------------------- | ----------- | ---------------------- | --- | ------------------------------------------------------ |
+| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo        | —                      | —   | first item; enables the rest                           |
+| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review   | `kernel-err-bands`     | #4  | PR open; netlink scan measured, see 2026-12-22 log     |
+| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review   | `kernel-slot-handoff`  | #5  | PR open; see 2026-12-23 log                            |
+| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review   | `kernel-frees-through` | #6  | PR open; see 2026-12-23 log                                           |
+| K2c  | same-module frees hop (`destroy` → inner free)                | todo        | —                      | —   | decide after K2b; may stay a harness-rules concern     |
+| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-progress | `kernel-field-flag`    | —   | fix + tests on the branch; see 2026-12-24 log                         |
+| K4   | W0001 only when the synthesized pointer is dereferenced       | reproduced  | —                      | —   | probe `w0001.c`; 4 warnings, none dereferenced         |
+| K5   | E0005 families (setup-object, list backlink)                  | todo        | —                      | —   | collect fresh reproducers first                        |
+| K6   | E0003/E0004/E0006 aggregate idioms                            | todo        | —                      | —   | reconcile against `feat/c-ownership-refinements` first |
+| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo        | —                      | —   | after K1–K3                                            |
+| S3   | clippy in CI                                                  | todo        | —                      | —   | any time                                               |
 
 Cross-branch context at the time of writing: PR 3 (`kernel-leak-shapes`) is
 open; PRs 1–2 are drafts; `feat/c-ownership-refinements` (15 commits) and its
@@ -40,17 +40,17 @@ pipeline (`clang -O0 -Xclang -disable-O0-optnone -gline-tables-only` →
 `ownership.py` annotate → `borrir check --escape-on-call
 --assume-external-reads`).
 
-| Probe (function)                             | Item    | Behaviour at 34b4b7b          | Target                            |
-| -------------------------------------------- | ------- | ----------------------------- | --------------------------------- |
-| `shapes.c` `uaf_via_container_of`            | control | E0002 ×2 (correct)            | unchanged — must stay found       |
-| `shapes.c` `reload_null_test`                | K2a     | **E0007 (false)**             | clean since `kernel-slot-handoff` |
+| Probe (function)                             | Item    | Behaviour at 34b4b7b          | Target                             |
+| -------------------------------------------- | ------- | ----------------------------- | ---------------------------------- |
+| `shapes.c` `uaf_via_container_of`            | control | E0002 ×2 (correct)            | unchanged — must stay found        |
+| `shapes.c` `reload_null_test`                | K2a     | **E0007 (false)**             | clean since `kernel-slot-handoff`  |
 | `slot.c` `f`                                 | K2b     | **E0007 (false)**             | clean since `kernel-frees-through` |
-| `guard.c` `register_thing`                   | K3      | **E0007 (false)**             | clean                             |
-| `iserr.c` `f`                                | K1      | **E0007 (false)** at 34b4b7b  | clean since `kernel-err-bands`    |
-| `w0001.c` `err_ptr`/`untag`/`ptv`/`tag`      | K4      | W0001 ×4                      | note-severity W0001               |
-| `w0001.c` `ret_const_err`                    | control | silent (constant `inttoptr`)  | unchanged                         |
-| `retphi.c` `f`, `g`                          | control | clean (per-edge return views) | unchanged                         |
-| `retphi.c` `g` early `return 0` + phi return | control | clean                         | unchanged                         |
+| `guard.c` `register_thing`                   | K3      | **E0007 (false)**             | clean since `kernel-field-flag` |
+| `iserr.c` `f`                                | K1      | **E0007 (false)** at 34b4b7b  | clean since `kernel-err-bands`     |
+| `w0001.c` `err_ptr`/`untag`/`ptv`/`tag`      | K4      | W0001 ×4                      | note-severity W0001                |
+| `w0001.c` `ret_const_err`                    | control | silent (constant `inttoptr`)  | unchanged                          |
+| `retphi.c` `f`, `g`                          | control | clean (per-edge return views) | unchanged                          |
+| `retphi.c` `g` early `return 0` + phi return | control | clean                         | unchanged                          |
 
 Re-verify the whole matrix after each item lands; the controls are the
 regression half of the suite. To re-run:
@@ -91,6 +91,11 @@ Queue rows to watch: `rt6_insert_exception()` and `udp_tunnel_nic_register()`
 and the "only reachable with the value an ERR_PTR" rows (K1).
 `rt6_insert_exception()` is clear since `kernel-slot-handoff` (2026-12-23);
 its two E0007s were the bucket allocation, not the exception.
+`udp_tunnel_nic_register()` is clear since `kernel-field-flag` (2026-12-24),
+but only on the whole `net/` + `drivers/net/` surface — the canonical roots
+regex does not reach `net/ipv4/udp_tunnel_nic.c` (`net/ipv4` is built for the
+ipmr pair). Its callee's own two E0007s (`udp_tunnel_nic_alloc`, the
+`err_free_prev_entries` loop) are a different shape and stay.
 
 The NFS surface is measurable again: the compile DB
 (`/nix/store/lyw6zll...-xtcp2-linux-borrir-compile-db-nfs`, 170 files) and the
@@ -101,6 +106,58 @@ K2b branch: 1740 findings, 211 E0007, 1041 W0001 — byte-identical before and
 after K2b.
 
 ## Work log
+
+### 2026-12-24 — K3 implemented on `kernel-field-flag`
+
+- A NULL test of a field of one object is a flag the way an integer parameter
+  is: `Flag::FieldLoad { base, path }`, and the guarded-allocation join is
+  unchanged — the allocation guarded by one test owns nothing on the edge that
+  takes the other's other side. What is new is the interval check (`FieldFlag`):
+  the field holds one value between the two loads only while nothing on a path
+  between them can write it.
+- **The plan's writer check needed one generalization.** It modeled the field's
+  place as an `Address` — a root plus a path — but the real
+  `udp_tunnel_nic_register()` loads its base: `info = dev->udp_tunnel_nic_info`,
+  and every load of `info->shared` geps off a load result, which no `address()`
+  walk resolves. The place is the base register plus the path, and the writer
+  check follows the checker's alias discipline (the one `HeapFields` clobbers
+  by): a register names one object; two loaded pointers name the same object
+  only when they load the same slot; a store through one object never writes
+  another's; a fresh `noalias` allocation is no object a register held before
+  it (the `node->dev` store in the interval writes the node, not `info` — the
+  load that defined the base dominates the allocation, so the object it read
+  predates it). What the discipline does not model — a different slot made to
+  hold the same pointer, a store through a call result — counts as a writer.
+- The interval is all pairs: which pair of loads a join needs is not known when
+  the truth table is built, so one writer between any two of the field's tested
+  loads retires the flag for all of them. Two loads in one block are their own
+  pair whose interval is the whole block — the short way from one load to the
+  other and the long way through a loop are not told apart, which the first
+  netlink scan made expensive to forget: 13 files crashed on a slice index
+  (`starts at 8 but ends at 5`) before the pair order was handled, and the
+  scans were re-run from scratch after the fix.
+- **The flag is corpus-flag-dependent, honestly.** The
+  `__SCT__WARN_trap(ptr)` call in the alloc-tag path takes a pointer computed
+  by inline asm, unresolvable in the model — only `--assume-external-reads`
+  reads it as a reader, which is what the plan's "an external call only breaks
+  the interval when it receives a pointer that reaches the object" relies on.
+  The probe's `utn_alloc(info, n)` likewise. Without the flags the interval is
+  broken and the probe keeps its E0007 — pinned by the compiled fixture's
+  flagless row.
+- Measured, honestly: the canonical netlink surface is **byte-identical**
+  (3200 findings, 129 E0007); so are iproute2 (48 E0007) and NFS (211 E0007).
+  The whole `net/` + `drivers/net/` tree (370 files, the compile DB has
+  `net/ipv4` whole) goes 4379 → 4377 findings, 182 → 180 E0007: **exactly the
+  two `udp_tunnel_nic_register()` rows** (`%201`, `%223` — the alloc-tag macro
+  splits the one `kzalloc_obj` into two calls merged by a phi), nothing else.
+- Fixtures: `flag-field.ll` (11 functions — the guard.c shape, the two
+  fresh-allocation and phi-merged allocations, the plan's four negatives, the
+  same-slot re-load writer, the different-slot reader, and the same-block
+  pair both ways) and `clang-guard.ll` (the compiled probe: E0007 flagless,
+  clean under the corpus flags). 59 tests; `nix flake check` green; both
+  xtcp2 selftests pass unchanged; clippy is broken in the toolchain for the
+  base tree too (rustup update — `check-cfg` needs `-Z unstable-options`),
+  so no clippy run this time.
 
 ### 2026-12-23 — K2b implemented on `kernel-frees-through`
 

@@ -1296,7 +1296,7 @@ impl<'a> Analysis<'a> {
         // error bands join the same map: an alloc-rule callee that returns an
         // error pointer or the zero-size sentinel has not allocated on the edge
         // that takes them.
-        let flag_guards = FlagGuards::build(func, &roots, &succs, &preds);
+        let flag_guards = FlagGuards::build(func, &roots, callees, opts, &copies, &succs, &preds);
         let defs: HashMap<&str, &InstKind> = func
             .blocks
             .iter()
@@ -3358,10 +3358,336 @@ impl<'a, 'c> HeapFields<'a, 'c> {
     }
 }
 
+/// The end of a pointer's derivation and the constant `getelementptr` steps from there to
+/// the pointer: `None` when an index is not a constant, in which case the end still names
+/// the object, just no field of it.
+type Derivation<'a> = (&'a str, Option<Vec<GepStep<'a>>>);
+
+/// The interval check that makes two loads of one field one flag.
+///
+/// A field holds one value across an interval only when nothing between the loads can have
+/// written it, which is positional: the writer has to sit on a path from one load to the
+/// other. Whether a given instruction can write the field follows the checker's alias
+/// discipline, the same one `HeapFields` clobbers by: a register names one object, two
+/// loaded pointers name the same object only when they load the same slot, a store through
+/// one object never writes another's, and a fresh allocation is no object a register held
+/// before it. What that discipline does not model — a different slot made to hold the same
+/// pointer, a call result that points anywhere — counts as a writer, so the check errs on
+/// the side of not joining.
+struct FieldFlag<'a, 'c> {
+    func: &'a Function,
+    roots: &'c BTreeMap<String, RootInfo>,
+    callees: &'a HashMap<String, CalleeSummary>,
+    opts: &'c CheckOptions,
+    copies: &'c HashMap<&'a str, &'a str>,
+    defs: HashMap<&'a str, &'a InstKind>,
+    pos: HashMap<&'a str, (usize, usize)>,
+    succs: &'c [Vec<usize>],
+    preds: &'c [Vec<usize>],
+}
+
+impl<'a, 'c> FieldFlag<'a, 'c> {
+    fn new(
+        func: &'a Function,
+        roots: &'c BTreeMap<String, RootInfo>,
+        callees: &'a HashMap<String, CalleeSummary>,
+        opts: &'c CheckOptions,
+        copies: &'c HashMap<&'a str, &'a str>,
+        succs: &'c [Vec<usize>],
+        preds: &'c [Vec<usize>],
+    ) -> Self {
+        let mut defs = HashMap::new();
+        let mut pos = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for (ii, inst) in blk.instructions.iter().enumerate() {
+                if let Some(r) = inst.result.as_deref() {
+                    defs.insert(r, &inst.kind);
+                    pos.insert(r, (bi, ii));
+                }
+            }
+        }
+        Self {
+            func,
+            roots,
+            callees,
+            opts,
+            copies,
+            defs,
+            pos,
+            succs,
+            preds,
+        }
+    }
+
+    /// The register ends of `reg`'s pointer derivation, following copies, casts,
+    /// `getelementptr`s and the incoming values of phis.
+    fn derivations(&self, reg: &'a str) -> Vec<Derivation<'a>> {
+        self.derive(
+            copied_register(self.copies, reg),
+            Some(Vec::new()),
+            &mut HashSet::new(),
+        )
+    }
+
+    fn derive(
+        &self,
+        cur: &'a str,
+        steps: Option<Vec<GepStep<'a>>>,
+        seen: &mut HashSet<&'a str>,
+    ) -> Vec<Derivation<'a>> {
+        if !seen.insert(cur) {
+            return Vec::new();
+        }
+        if self.roots.contains_key(cur) {
+            return vec![(
+                cur,
+                steps.map(|mut p| {
+                    p.reverse();
+                    p
+                }),
+            )];
+        }
+        match self.defs.get(cur) {
+            Some(InstKind::GetElementPtr {
+                source_ty,
+                base,
+                indices,
+            }) => {
+                let steps = if constant_index_path(indices).is_none() {
+                    None
+                } else {
+                    steps.map(|mut p| {
+                        p.push((source_ty.as_str(), indices.as_slice()));
+                        p
+                    })
+                };
+                self.derive(base, steps, seen)
+            }
+            Some(InstKind::BitCast {
+                src,
+                dst_is_ptr: true,
+                ..
+            }) => self.derive(src, steps, seen),
+            Some(InstKind::Phi {
+                is_ptr: true,
+                incoming,
+            }) => incoming
+                .iter()
+                .flat_map(|(val, _)| {
+                    let val = copied_register(self.copies, val);
+                    self.derive(val, steps.clone(), seen)
+                })
+                .collect(),
+            _ => vec![(
+                cur,
+                steps.map(|mut p| {
+                    p.reverse();
+                    p
+                }),
+            )],
+        }
+    }
+
+    /// The place a load reads: the register its pointer's derivation ends at, and the
+    /// constant steps to the field. `None` unless the pointer is a chain of casts and
+    /// constant-index `getelementptr`s off one register, which is what a field access is.
+    fn load_place(&self, load: &'a str) -> Option<(&'a str, Vec<GepStep<'a>>)> {
+        let InstKind::Load { ptr, .. } = self.defs.get(copied_register(self.copies, load))? else {
+            return None;
+        };
+        let ptr = copied_register(self.copies, ptr);
+        let derivations = self.derivations(ptr);
+        let [(base, Some(path))] = derivations.as_slice() else {
+            return None;
+        };
+        Some((base, path.clone()))
+    }
+
+    /// Whether any instruction on a path from the load at `a` to the load at `b` can write
+    /// `path` of the object `base` points to. `a`'s block reaching `b`'s is the caller's
+    /// to check: no path between them, no interval to guard.
+    fn interval_writes(
+        &self,
+        a: (usize, usize),
+        b: (usize, usize),
+        base: &str,
+        path: &[GepStep],
+    ) -> bool {
+        let (ba, ia) = a;
+        let (bb, ib) = b;
+        // Blocks a path can be in once it has left `a`'s load behind, and blocks it can
+        // still be in before it reaches `b`'s load; their overlap is the interval.
+        let mut after = HashSet::from([ba]);
+        for &s in &self.succs[ba] {
+            for bi in blocks_reachable_from(s, self.succs) {
+                after.insert(bi);
+            }
+        }
+        let mut before = HashSet::from([bb]);
+        let mut work = vec![bb];
+        while let Some(bi) = work.pop() {
+            for &p in &self.preds[bi] {
+                if before.insert(p) {
+                    work.push(p);
+                }
+            }
+        }
+        for bi in after.intersection(&before).copied().collect::<Vec<_>>() {
+            let len = self.func.blocks[bi].instructions.len();
+            // A pair whose loads share a block checks the whole block: the interval
+            // runs from one load to the other the short way, or through the loop
+            // and back the long way, and the two are not told apart here.
+            let (lo, hi) = match (bi == ba, bi == bb) {
+                (true, true) => (0, len),
+                (true, false) => (ia + 1, len),
+                (false, true) => (0, ib),
+                (false, false) => (0, len),
+            };
+            for inst in &self.func.blocks[bi].instructions[lo.min(len)..hi.min(len)] {
+                if self.may_write_field(inst, base, path) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the instruction can write `path` of the object `base` points to.
+    fn may_write_field(&self, inst: &Instruction, base: &str, path: &[GepStep]) -> bool {
+        match &inst.kind {
+            InstKind::Store { ptr, .. } => self.names_cell(ptr, base, path),
+            InstKind::Call {
+                callee,
+                is_asm,
+                args,
+                attrs,
+                ..
+            } => {
+                let site = CallSite::new(callee, self.callees, *is_asm, attrs, self.opts);
+                args.iter().enumerate().any(|(idx, arg)| {
+                    arg.is_ptr
+                        && site.effect(idx, arg).mutates()
+                        && self.names_object(&arg.value, base)
+                })
+            }
+            // The other opcodes that write memory write through their pointer operand.
+            InstKind::Other { opcode, .. } if ATOMIC_WRITE_OPCODES.contains(&opcode.as_str()) => {
+                inst.used_values()
+                    .iter()
+                    .any(|reg| self.names_object(reg, base))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the pointer can name the cell `path` of `base`'s object.
+    fn names_cell(&self, ptr: &str, base: &str, path: &[GepStep]) -> bool {
+        let cell = Address {
+            root: base,
+            path: Some(path.to_vec()),
+        };
+        self.derivations(ptr).into_iter().any(|(end, steps)| {
+            self.endpoint_may_name(end, base)
+                && steps.as_ref().map_or(true, |q| cell.may_overlap(q))
+        })
+    }
+
+    /// Whether the pointer can name any part of `base`'s object: a callee that receives
+    /// one walks to the field itself.
+    fn names_object(&self, ptr: &str, base: &str) -> bool {
+        self.derivations(ptr)
+            .into_iter()
+            .any(|(end, _)| self.endpoint_may_name(end, base))
+    }
+
+    /// Whether a pointer ending at `end` can name the object the register `base` names,
+    /// in the checker's alias discipline: register identity for roots and slots, a fresh
+    /// allocation apart from every pointer that predates it, everything else a writer.
+    fn endpoint_may_name(&self, end: &str, base: &str) -> bool {
+        if end == base {
+            return true;
+        }
+        if self.roots.contains_key(base) {
+            // One root is another root's object never; a load of a place inside the
+            // object holds a pointer out of it, which is apart from the object itself.
+            if self.roots.contains_key(end) {
+                return false;
+            }
+            if let Some(InstKind::Load { ptr, .. }) = self.defs.get(end) {
+                return !self.derivations(ptr).into_iter().any(|(e, _)| e == base);
+            }
+            return true;
+        }
+        if self.roots.contains_key(end) {
+            // The object a load read cannot be an allocation made after the read: a
+            // `noalias` allocation is no pointer that existed before it. A param, a stack
+            // slot or a global may be it, and so may an allocation the load can precede.
+            return !matches!(
+                self.roots.get(end).map(|r| r.kind),
+                Some(RootKind::HeapAlloc)
+            ) || !self.load_precedes_alloc(base, end);
+        }
+        if let (Some(InstKind::Load { .. }), true) = (
+            self.defs.get(end),
+            matches!(self.defs.get(base), Some(InstKind::Load { .. })),
+        ) {
+            return self.same_slot(end, base);
+        }
+        true
+    }
+
+    /// Whether the instruction defining `base` runs before the allocation of the heap root
+    /// `root` on every path, so the object `base` loaded cannot be the one `root` allocated.
+    fn load_precedes_alloc(&self, base: &str, root: &str) -> bool {
+        if !matches!(self.defs.get(base), Some(InstKind::Load { .. })) {
+            return false;
+        }
+        let (Some(&(bl, il)), Some(&(br, ir))) = (self.pos.get(base), self.pos.get(root)) else {
+            return false;
+        };
+        if bl == br {
+            return il < ir;
+        }
+        // The entry block is on every path; any other block is on every path to the
+        // allocation when avoiding it disconnects the allocation.
+        if bl == 0 {
+            return true;
+        }
+        !blocks_reachable_avoiding(0, bl, self.succs).contains(&br)
+    }
+
+    /// Whether two loaded pointers can be the same object: whether they load the same
+    /// place. Two different slots are apart — one being made to hold the other's pointer
+    /// is not modeled.
+    fn same_slot(&self, a: &str, b: &str) -> bool {
+        let (Some(InstKind::Load { ptr: pa, .. }), Some(InstKind::Load { ptr: pb, .. })) =
+            (self.defs.get(a), self.defs.get(b))
+        else {
+            return true;
+        };
+        let slots_a = self.derivations(pa);
+        let slots_b = self.derivations(pb);
+        slots_a.iter().any(|(ea, ra)| {
+            slots_b
+                .iter()
+                .any(|(eb, rb)| ea == eb && (ra.is_none() || rb.is_none() || ra == rb))
+        })
+    }
+}
+
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 enum Flag {
     Parameter(String),
     Comparison(String, IntComparison),
+    /// A NULL test of a field of one object (`info->shared`), loaded where the allocation
+    /// happens and again where it is handed off. The base register names the object (a
+    /// root, or a load of one place, the same discipline the checker's alias model works
+    /// in), and `path` is the constant `getelementptr` steps to the field. Only a writer-free
+    /// interval between two loads of it makes the two tests one flag; see `FieldFlag`.
+    FieldLoad {
+        base: String,
+        path: Vec<(String, Vec<String>)>,
+    },
 }
 
 /// Heap roots allocated only on one side of a stable flag test.
@@ -3370,7 +3696,9 @@ enum Flag {
 /// flag twice. On the path where the second test finds `on` zero, nothing was allocated,
 /// but a path-insensitive merge still carries the allocation of the first test. A
 /// parameter is one SSA value for the whole call, so a root allocated only under one
-/// outcome of the flag owns nothing on an edge that takes the other.
+/// outcome of the flag owns nothing on an edge that takes the other. A field of one object
+/// loaded twice is the same flag when nothing between the loads can have written it
+/// (`FieldFlag`), which is what the code that loads an immutable field relies on.
 #[derive(Debug, Default)]
 struct FlagGuards {
     /// Condition register -> the flag it tests, and whether the register is true when the
@@ -3385,21 +3713,84 @@ impl FlagGuards {
     fn build(
         func: &Function,
         roots: &BTreeMap<String, RootInfo>,
+        callees: &HashMap<String, CalleeSummary>,
+        opts: &CheckOptions,
+        copies: &HashMap<&str, &str>,
         succs: &[Vec<usize>],
         preds: &[Vec<usize>],
     ) -> Self {
+        // The interval check for field flags, which needs the call effects and the
+        // derivation walk of the checker's alias discipline.
+        let field = FieldFlag::new(func, roots, callees, opts, copies, succs, preds);
+
         // Registers that are zero exactly when an integer parameter is zero: the parameter,
         // a widening of one, or a comparison of one with zero. Any other comparison of a
-        // parameter with a constant (`sel >= 0`) is a flag of its own.
+        // parameter with a constant (`sel >= 0`) is a flag of its own. A NULL test of a
+        // load of a constant field path (`info->shared`) is one too — the loads it joins
+        // are checked against each other below.
         let mut truth: HashMap<String, (Flag, bool)> = func
             .params
             .iter()
             .filter(|p| !p.is_ptr)
             .map(|p| (p.name.clone(), (Flag::Parameter(p.name.clone()), true)))
             .collect();
+        let mut tested: HashMap<Flag, Vec<(usize, usize)>> = HashMap::new();
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let InstKind::PtrNullCmp { ptr, eq } = &inst.kind else {
+                continue;
+            };
+            let Some(res) = &inst.result else { continue };
+            let Some((base, path)) = field.load_place(ptr) else {
+                continue;
+            };
+            // The register is true when the field is non-null, the polarity a branch
+            // joins its sides by.
+            let flag = Flag::FieldLoad {
+                base: base.to_string(),
+                path: path
+                    .iter()
+                    .map(|(ty, idx)| (ty.to_string(), idx.to_vec()))
+                    .collect(),
+            };
+            if let Some(&pos) = field.pos.get(copied_register(copies, ptr.as_str())) {
+                tested.entry(flag.clone()).or_default().push(pos);
+                truth.insert(res.clone(), (flag, !eq));
+            }
+        }
         if truth.is_empty() {
             return Self::default();
         }
+
+        // Two tests of one field are one flag only while nothing between their loads can
+        // have written it. One failing interval retires the field: which pair of loads the
+        // join needs is not known here, so none of them gets to claim it.
+        let mut retired: HashSet<Flag> = HashSet::new();
+        for (flag, loads) in &tested {
+            for &a in loads {
+                for &b in loads {
+                    if a == b
+                        || !blocks_reachable_from(a.0, succs).contains(&b.0)
+                        || (a.0 == b.0 && a.1 >= b.1)
+                    {
+                        continue;
+                    }
+                    let Flag::FieldLoad { base, path } = flag else {
+                        continue;
+                    };
+                    let steps: Vec<GepStep> = path
+                        .iter()
+                        .map(|(ty, idx)| (ty.as_str(), idx.as_slice()))
+                        .collect();
+                    if field.interval_writes(a, b, base, &steps) {
+                        retired.insert(flag.clone());
+                    }
+                }
+            }
+        }
+        if !retired.is_empty() {
+            truth.retain(|_, (flag, _)| !retired.contains(flag));
+        }
+
         loop {
             let mut changed = false;
             for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
