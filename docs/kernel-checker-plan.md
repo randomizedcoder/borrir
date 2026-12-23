@@ -1,0 +1,295 @@
+# Kernel C shapes for the checker — a plan
+
+Date: 2026-12-22. Base: `kernel-leak-shapes` at 34b4b7b (PR 3). This is the
+follow-up roadmap for the C-side refinement of `borrir-core`, written after
+recon of the xtcp2 harness and of what PR 3 left open.
+
+## Where the plan comes from
+
+Two sources, both already adjudicated against real code:
+
+1. **PR 3's own "Not covered" list** — the two shapes the kernel scans still
+   report as false leaks: the local whose address is passed to a callee and then
+   NULL-tested through a reload (`rt6_insert_exception()`, net/ipv6/route.c:1718
+   at the 7.4-rc4 pin), and the guard re-read from memory
+   (`udp_tunnel_nic_register()`, net/ipv4/udp_tunnel_nic.c:790).
+
+2. **The old xtcp2 postfilter** — `nix/borrir/driver/postfilter.py` as it stood
+   at xtcp2 commit `92ee5a2da` (`git show 92ee5a2da:nix/borrir/driver/postfilter.py`)
+   is ~1200 lines of Python that re-parses the `.ll`, rebuilds the CFG (`FnIr`),
+   and _refutes_ borrIR findings: a path-sensitive leak refuter with null and
+   IS_ERR guard facts, dedicated-slot value chains, same-module aggregate
+   consumers, phi-constant facts and correlated re-tested guards. Every rule in
+   that file is a checker-level fix with a hand-adjudicated false-positive
+   corpus behind it (the branches `685cd1445`, `0e8b93c58`, `abcec5d63`,
+   `24913bda4`, `92ee5a2da` record how the queues were brought down to size).
+
+The direction: **port the refutation into `borrir-core`** so the Python layer
+can shrink to zero. Every K-item below has a reproducer in `docs/probes/`
+compiled through the exact harness pipeline, is implemented in the checker with
+table-driven tests, and lands with fixture rows on both sides (borrir's own
+suite and xtcp2's `nix/borrir/fixtures/<target>/{cases.c,expected.json}`) so a
+checker change cannot silently reclassify a scan.
+
+Why this is worth it beyond the kernel: the same shapes are the C noise that the
+iproute2, ROCm and FRR harnesses postfilter today, and every shape moved into
+the checker shows up in `borrir check` for any user and in the playground.
+
+## Verified baseline (2026-12-22, before any of this work)
+
+Already correct at `kernel-leak-shapes` — these are controls that the K-items
+must not regress (`docs/probes/retphi.c`, `docs/probes/shapes.c`):
+
+- `container_of` lowers to a plain `getelementptr` at -O0; provenance is kept,
+  and a use-after-free through the container_of result is found (E0002).
+- `inttoptr` of a compile-time constant does not warn (only a computed integer
+  triggers W0001).
+- Returning an allocation through a phi, including a phi that merges null and an
+  early `return 0`, is clean — the per-edge `return_views` work holds.
+- `cargo test --workspace`: 52 tests, green.
+
+PR 3's scan results for orientation (before → after PR 3):
+
+| Scan                       | Files | E0007     | W0001       | Review queue |
+| -------------------------- | ----- | --------- | ----------- | ------------ |
+| net/ipv4, net/ipv6         | 227   | 461 → 147 | 1270 → 599  | 25 → 13      |
+| NFS (fs/nfs, fs/nfsd, ...) | 170   | 905 → 241 | 1075 → 1041 | 11 → 11      |
+| netlink surface            | 155   | 441 → 131 | 743 → 550   | 9 → 9        |
+
+The queue counts are postfilter output (the current xtcp2 branch carries an
+empty stub; the adjudicated rules live in branch history at `92ee5a2da`).
+
+## Work items
+
+Ordered by scan impact over effort. Line references are to `kernel-leak-shapes`
+at 34b4b7b and will drift; the function names are the anchors.
+
+### K1 — error-band guard edges (IS_ERR / ZERO_OR_NULL_PTR)
+
+- **Shape** (`docs/probes/iserr.c`): a rules-annotated allocator returns an
+  error pointer instead of allocating on the failure path; the caller tests
+  `(unsigned long)p >= (unsigned long)-4095` (IS_ERR; `-4096` in older trees) or
+  `(unsigned long)p <= 16` (ZERO_OR_NULL_PTR / the `malloc(0)` sentinel), lifted
+  through the usual zext/sext/xor chains, and returns on the error edge.
+  `borrir` models the alloc-rule call as an unconditional root, so the error
+  return reports **E0007**.
+- **Want**: on the error-band edge, the root was not allocated — the same
+  treatment a NULL test gets. This is exactly what the postfilter's
+  `err_guard` decides, band by band, polarity carried through the lifting chain.
+- **Builds on**: `null_tested_roots` (checker.rs:3164) and `refine_null_edge`
+  (checker.rs:3286) already walk guard tests per incoming edge; the parser's
+  `IntCmp`/`ZeroTest` normalization already flattens the lifting chains (the
+  same chains the postfilter re-implements in Python).
+- **Scope decision to make at implementation**: hardcode the two standard bands
+  (`[-4095, -1]` and `<= 16`), or declare them per-allocator in the rules file
+  (`error-bands: [[-4095, -1]]`). The bands are C-level sentinels (Linux ERR_PTR
+  and glibc ZERO_SIZE_PTR), so the default set is defensible; the rules-file
+  spelling is the more general one and can carry both.
+- **Only ever suppresses**: the refinement applies to the error band of the
+  allocation's own value chain (`copies`/provenance), never to unrelated
+  integers, and it can only clear a report.
+- **Tests**: `iserr.c` as the positive; negative cases — the compared value not
+  being the allocation chain, a band that does not match, arithmetic on the
+  integer — keep E0007.
+- **Targets**: the "only reachable with the value an ERR_PTR" family; NFS's
+  queue (241) and the inet and netlink queues.
+
+### K2a — a captured slot hands off the slot's contents
+
+- **Shape** (`docs/probes/shapes.c`, `reload_null_test`): the local's address is
+  passed to a callee that may write it, then the local is reloaded, NULL-tested
+  and freed. `followed_slots` (checker.rs:887) excludes every slot in
+  `registers_passed_on` (checker.rs:2450) — the comment at checker.rs:871 names
+  the hole ("a slot passed to a callee … can be written behind the checker's
+  back") — so the reload is untracked, the `kfree` frees an untracked pointer,
+  and the root stays live: **E0007**. This is `rt6_insert_exception()`, PR 3's
+  first not-covered shape.
+- **Want**: when `--escape-on-call` and a call may capture the address of a
+  stack slot (or a heap field, the same one-value machinery as
+  `HeapFields`/`unique_slot_value`), the root currently stored there is handed
+  off: `escape(val, contents=true)` (checker.rs:1931) sets the state to
+  `Escaped`, and E0007 stops — the callee may keep it, free it, or replace it,
+  which is what "escaped" already means. `kfree` through a reload before the
+  capture keeps working exactly as today.
+- **Minimal version first**: loads after the capture stay untracked (today's
+  behaviour) and only the contents-escape is added. The follow-on version can
+  let the reload name the stored root so a later free through the reload marks
+  it `Freed`; the state arithmetic works out (`Escaped` → `Freed`), but the
+  first version is the FP fix on its own.
+- **Soundness**: identical in kind to what `--escape-on-call` already does for a
+  direct pointer argument — capture means "the callee may keep or free it". A
+  callee that only reads the slot can mask a real leak, the same tradeoff the
+  flag already makes everywhere.
+- **Tests**: `reload_null_test` as the positive; negatives — the slot freed
+  before the call must still be clean, a free of a _tracked_ reload before the
+  capture must still mark the root freed, and the slot that is never passed on
+  keeps today's tracking (that is `retphi.c`'s territory, do not regress it).
+
+### K2b — frees-through-memory (`destroy(&w)`)
+
+- **Shape** (`docs/probes/slot.c`): the frees-annotated argument names the
+  _slot_ (or a heap field) that holds the allocation. The free applies to the
+  slot's own roots (the alloca), the allocation root is never freed, and the
+  return reports **E0007**. In the NFS queue this is the `rsi_free()` /
+  `free_svc_cred()` family, which the postfilter answers with
+  `_dedicated_slots` ("the -O0 local dedicated to this allocation") plus
+  `_module_releases`.
+- **Want**: a frees-rule argument that resolves to a stack slot (or an owned
+  heap object's field, via the existing `HeapFields` loads) with a unique
+  stored value frees _that value_'s roots. The "unique stored value" condition
+  is `unique_slot_value` (checker.rs:883) — every store to the slot stores the
+  same pointer or a sentinel — which is the checker-grade version of the
+  postfilter's dedicated slot, minus its error-sentinel allowance (the
+  `p = alloc(); ...; p = ERR_PTR(err); return p;` idiom).
+- **Ordering**: after K2a, so the guard is shared: a slot captured by an earlier
+  call must not be assumed to still hold the stored root when the frees-rule
+  call arrives.
+- **Follow-on (K2c, optional)**: the same-module hop the postfilter needs today
+  (`destroy(&w)` → a _same-module_ static that frees through a constant gep
+  path). Interprocedural in borrir means `build_callee_table` (checker.rs:529)
+  — decide whether a one-hop, constant-path-only version is worth it after the
+  direct shape is in; it may be better to leave multi-hop to the harness rules
+  (`borrows`/`frees` on the outer wrapper).
+- **Tests**: `slot.c` as the positive; negatives — a slot that receives two
+  different pointers must not be freed by a call naming it; a non-frees callee
+  taking `&w` must keep E0007.
+
+### K3 — heap-field flag guards
+
+- **Shape** (`docs/probes/guard.c`): the guard is loaded from memory
+  (`info->shared`) where the allocation happens (load 1) and again where it is
+  handed off (load 3). `FlagGuards` (checker.rs:3014) knows only integer
+  _parameters_, so on the load-3-false edge the kzalloc root still owns:
+  **E0007**. This is `udp_tunnel_nic_register()`, PR 3's second not-covered
+  shape.
+- **Want**: a load of a constant field path of one object is a _stable flag on
+  the interval_ between the first test that guards the allocation and the
+  second test that guards the free/hand-off, **iff nothing in that interval can
+  write the field**: no store of the function to a place that `may_overlap`
+  (checker.rs:2652) it, and no call whose `HeapFields::may_write`
+  (checker.rs:2997) covers the object (`--assume-external-reads` already treats
+  external reads as readonly, so an external call only breaks the interval when
+  it receives a pointer that reaches the object). Two loads of the same
+  constant gep path on the same base register are then one flag.
+- **Mechanism**: `FlagGuards::truth` gains a second flag kind
+  (`Flag::FieldLoad { place }`); the guarded-allocation construction
+  (checker.rs:3068-) is unchanged — it already only joins a flag's
+  non-allocating outcome edges. The new part is the interval validity check,
+  which is positional (which instructions sit between the loads) and therefore
+  a small graph over the CFG the way `null_tested_roots` builds one.
+- **This is the shape PR 3 called "cannot be treated like a parameter"** — the
+  plan's position is that it cannot be treated _unconditionally_ like a
+  parameter, but a no-writer interval is sound and is what the real code relies
+  on (`info->shared` is an immutable driver-supplied field).
+- **Tests**: `guard.c` as the positive; negatives — a call between the loads
+  that may write the object (an internal callee with a mutable non-readonly
+  parameter it receives), or a store to the guard field between the loads, must
+  keep E0007; a _different_ field or a variable index must not refine.
+
+### K4 — W0001 only where the synthesized pointer is dereferenced
+
+- **Shape** (`docs/probes/w0001.c`): ERR_PTR of a computed error, pointer
+  tagging (`& ~1`, `| 1`), constant address math. The result is compared,
+  stored or returned, never used for a memory access in the function. All of
+  them warn today (`InstKind::IntToPtr { copy_of: None }`, checker.rs:1283).
+- **Want**: W0001 stays a warning only when the untracked pointer is used for a
+  memory access in that function — a load/store through it, or as the freed/
+  moved argument of a call. Otherwise it is a note (same code, `Severity::Note`,
+  so the harness's `by-check.txt` keys stay stable and the note still lands in
+  `report.txt`).
+- **Evidence**: the old postfilter classified _every_ W0001 as informational
+  ("inttoptr provenance note"), and W0001 is the single largest count in every
+  scan (599 / 1041 / 550 rows after PR 3). The dereference gate is the sound
+  version of that classification: an untracked pointer that is never
+  dereferenced cannot produce an ownership finding.
+- **Tests**: `w0001.c` as the positive (all four become notes); a negative —
+  an `inttoptr` result that _is_ loaded through stays a warning.
+- **Note**: the IR the gates read is already there in the parser's register
+  uses; this is a use-position analysis in the same pass that emits the warning.
+
+### K5 — the E0005 families (setup-object, list backlink)
+
+The postfilter's `_e0005` refutes two shapes of "stack pointer escapes via
+store into X": the intrusive-list backlink (`list_add(new, &local_head)`
+writes the stack head into the heap node's prev/next — keyed on the
+`__list_add_valid_or_report` debug call, so not yet a checker-grade rule), and
+the setup-object idiom: a stack address stored into an aggregate that this
+same function then passes to a callee, where the callee consumes it
+synchronously — the memory-carried version of what `--escape-on-call` already
+grants a direct argument. The second shape is the one worth porting; the first
+needs a reproducer found in the kernel tree first (it was an iproute2/FRR
+shape). **Start this item by collecting fresh reproducers, not by porting the
+Python.**
+
+### K6 — the E0003/E0004/E0006 aggregate idioms
+
+From the same postfilter: the API-view idiom (the same SSA value in two
+arguments — `setacls(inode, acl, acl)`), const globals and `__func__` handed to
+unannotated-but-readonly sinks, the readonly parameter forwarded to another
+callee, the compiler's self-assignment `memcpy(&c, &c, ...)`, the
+`COMPLETION_INITIALIZER_ONSTACK` three-memcpy `swap()`, and the destination-
+cursoring append. Some of these may already be answered by
+`feat/c-ownership-refinements` ("Cut two C noise classes: reborrows and reads
+by external functions"); reconcile against that branch's subjects before
+starting, so the item is scoped to what is genuinely left. Reproducers first,
+same as K5.
+
+## Structural items
+
+### S1 — a clang-compiled fixture suite in borrir
+
+`docs/probes/` is the seed. The destination is a flake check (next to
+`ownership-ir` in nix/checks.nix) that compiles a `tests/c/` directory with
+`pkgs.llvmPackages.clang` the harness way, annotates with a borrir-side rules
+file, and compares `borrir check --format json` output against per-function
+expected codes — the borrir-grade version of xtcp2's `cases.c`/`expected.json`.
+This pins the compiler's IR shapes (container_of as gep, the constant-inttoptr
+folding, the `-4095` lifting chains) so the checker's model keeps matching what
+clang emits, which the handwritten `.ll` tests cannot.
+
+### S2 — publish the checker's facts on the diagnostic
+
+The path-sensitive reasoning the Python refuter re-derives is reasoning the
+checker already has or is gaining: the null tests, flag guards and error bands
+per edge, the slot/field value chains. Emitting them on the diagnostic (a
+`facts` array in the JSON, or `--explain`) lets the harness adjudicate on
+borrIR's own output instead of re-parsing the `.ll` with `FnIr`, and turns any
+_remaining_ false positive into a smaller, more mechanical adjudication. Do
+this after K1–K3, when the fact vocabulary has settled.
+
+### S3 — clippy in CI
+
+PR 3's "cargo clippy was not run" should stop being possible: add clippy (the
+flake dev shell already has it) to the CI workflow the README badge points at.
+
+## Sequencing
+
+```
+PR 3 (kernel-leak-shapes) — in review
+  └─ S1 (fixture suite, seeded from docs/probes)   [first: small, enables the rest]
+      └─ K1 (IS_ERR bands)
+          └─ K2a (captured slot → contents hand-off)
+              └─ K2b (frees-through-memory)     [after K2a: shares the capture guard]
+                  └─ K3 (heap-field flag guards)
+                      └─ K4 (W0001 deref gate)
+      K5, K6 (reproducers first, then port; independent of the chain)
+  S2 after K1–K3; S3 any time.
+```
+
+None of K1–K4 overlaps the subjects in `feat/c-ownership-refinements` (15
+commits, unrebased; `local/review-fixes-pre-rebase` is its rework) or the open
+PRs 1–2, so the chain can go up independently. Keep the one-shape-per-PR
+convention the branch history already uses.
+
+## Definition of done, per K-item
+
+1. A reproducer in `docs/probes/` (already there for K1–K4) moves into the
+   fixture suite from S1, and a handwritten `.ll` table case with negative
+   cases joins the existing suite (`crates/borrir-core/tests/ir`, `llvm-as`
+   clean, `.ll`/`.bc` diagnostics compared).
+2. The affected scan runs before/after — the row in question leaves the queue,
+   no finding that was not in the baseline appears (W0001 aside).
+3. xtcp2's postfilter rules that answered the same shape are deleted, and the
+   harness fixture row (`nix/borrir/fixtures/<target>/{cases.c,expected.json}`)
+   is added so a borrir bump cannot silently reclassify.
+4. `cargo test --workspace`, `nix fmt`, `nix flake check` green.
