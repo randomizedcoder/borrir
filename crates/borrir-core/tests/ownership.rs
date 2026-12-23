@@ -69,3 +69,16 @@ fn flag_guarded_allocations() {
         ],
     );
 }
+
+#[test]
+fn error_band_guards() {
+    check_fixture(
+        include_str!("ir/iserr-band.ll"),
+        &[
+            ("@wrong_constant", "E0007"),
+            ("@constant_first", "E0007"),
+            ("@band_of_parameter", "E0007"),
+            ("@null_leaf_after_alloc", "E0007"),
+        ],
+    );
+}

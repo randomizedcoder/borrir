@@ -1,0 +1,9 @@
+[
+  { "description": "kmalloc returns owned memory", "match": "kmalloc", "returns": "alloc" },
+  { "description": "kzalloc returns owned memory", "match": "kzalloc", "returns": "alloc" },
+  { "description": "kcalloc returns owned memory", "match": "kcalloc", "returns": "alloc" },
+  { "description": "malloc returns owned memory", "match": "malloc", "returns": "alloc" },
+  { "description": "utn_alloc returns owned memory", "match": "utn_alloc", "returns": "alloc" },
+  { "description": "kfree releases parameter 0", "match": "kfree", "frees": 0 },
+  { "description": "destroy frees the pointee of parameter 0", "match": "destroy", "frees": 0 }
+]

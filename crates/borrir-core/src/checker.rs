@@ -661,7 +661,7 @@ struct Analysis<'a> {
     /// Exact copies and pointers derived by GEP / bitcast.
     derived_from: HashMap<&'a str, &'a str>,
     use_spans: HashMap<String, Span>,
-    /// NULL tests of heap roots, keyed by the condition register; see `build`.
+    /// NULL and error-band tests of heap roots, keyed by the condition register; see `build`.
     null_tests: HashMap<String, (Vec<String>, bool)>,
     /// Realloc results, each with the root the realloc replaces; see `build`.
     realloc_links: HashMap<String, String>,
@@ -1095,8 +1095,17 @@ impl<'a> Analysis<'a> {
         // condition register, and realloc results linked to the pointer they
         // replace, so the NULL edge of a failed realloc gives the old one back.
         // A NULL test of a pointer loaded from a followed slot tests the register
-        // that slot holds, which is how clang -O0 spells `if (!p)`.
+        // that slot holds, which is how clang -O0 spells `if (!p)`. The kernel's
+        // error bands join the same map: an alloc-rule callee that returns an
+        // error pointer or the zero-size sentinel has not allocated on the edge
+        // that takes them.
         let flag_guards = FlagGuards::build(func, &roots, &succs, &preds);
+        let defs: HashMap<&str, &InstKind> = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|i| i.result.as_deref().map(|r| (r, &i.kind)))
+            .collect();
         let mut null_tests: HashMap<String, (Vec<String>, bool)> = HashMap::new();
         let mut realloc_links: HashMap<String, String> = HashMap::new();
         for blk in &func.blocks {
@@ -1117,6 +1126,22 @@ impl<'a> Analysis<'a> {
                             null_tests.insert(res.clone(), (tested_roots, *eq));
                         }
                     }
+                    InstKind::IntCmp { src, comparison } => {
+                        if let Some((ptr, err_when_true)) = err_band_test(src, comparison, &defs) {
+                            let tested = copied_register(&copies, ptr);
+                            if let Some(tested_roots) = null_tested_roots(
+                                func,
+                                &roots,
+                                &block_index,
+                                &succs,
+                                tested,
+                                &blk.label,
+                                &copies,
+                            ) {
+                                null_tests.insert(res.clone(), (tested_roots, err_when_true));
+                            }
+                        }
+                    }
                     InstKind::Call { callee, args, .. } => {
                         let is_realloc = callees
                             .get(callee)
@@ -1133,6 +1158,30 @@ impl<'a> Analysis<'a> {
                     }
                     _ => {}
                 }
+            }
+        }
+
+        // The C condition operators lift a test before the branch (`%95 = xor i1
+        // %94, true`, a widening, `icmp ne i64 %99, 0`); the parser folds each link
+        // into a zero test, so carry the facts along the chain, an inverted link
+        // flipping the side the fact holds on.
+        loop {
+            let mut changed = false;
+            for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+                let Some(res) = &inst.result else { continue };
+                let InstKind::ZeroTest { src, inverted } = &inst.kind else {
+                    continue;
+                };
+                if null_tests.contains_key(res) {
+                    continue;
+                }
+                if let Some((tested, fact_when_true)) = null_tests.get(src.as_str()).cloned() {
+                    null_tests.insert(res.clone(), (tested, fact_when_true != *inverted));
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
 
@@ -3158,9 +3207,47 @@ fn blocks_reachable_avoiding(start: usize, avoid: usize, succs: &[Vec<usize>]) -
 /// Spelling of the null pointer constant as an instruction operand.
 const NULL_OPERAND: &str = "null";
 
+/// The pointer an error-band test compares, and whether the band is the comparison's TRUE
+/// side. The kernel's `IS_ERR` is `(unsigned long)p >= -4095` (`-4096` in older trees; `ult`
+/// is the same test the other way around) and `ZERO_OR_NULL_PTR` is `<= 16` (`ugt`
+/// reversed): an alloc-rule callee that returns an error pointer or the zero-size sentinel
+/// has not allocated on that path. The integer reaches the comparison through the parser's
+/// zero-test lifts, which preserve the value.
+fn err_band_test<'a>(
+    src: &str,
+    comparison: &IntComparison,
+    defs: &HashMap<&str, &'a InstKind>,
+) -> Option<(&'a str, bool)> {
+    let err_when_true = match (comparison.predicate.as_str(), comparison.constant.as_str()) {
+        ("uge", "-4095" | "-4096") => true,
+        ("ult", "-4095" | "-4096") => false,
+        ("ule", "16") => true,
+        ("ugt", "16") => false,
+        _ => return None,
+    };
+    // A constant on the left does not spell the kernel macros, whose comparisons
+    // LLVM keeps the register first for.
+    if comparison.constant_first {
+        return None;
+    }
+    let mut cur = src;
+    // Each step goes to an earlier definition, so a longer walk is malformed IR.
+    for _ in 0..=defs.len() {
+        match defs.get(cur).copied()? {
+            InstKind::PtrToInt { src, .. } => return Some((src.as_str(), err_when_true)),
+            InstKind::ZeroTest {
+                src,
+                inverted: false,
+            } => cur = src.as_str(),
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// The heap roots a NULL test of `ptr` decides: `ptr` itself, or every root that pointer phis
 /// merge into `ptr`, with or without `null` (`p = cond ? malloc(n) : NULL`, or the two calls
-/// of `p = big ? vmalloc(n) : malloc(n)`).
+/// of `p = big ? vmalloc(n) : malloc(n)`). An error-band test decides the same roots.
 fn null_tested_roots(
     func: &Function,
     roots: &BTreeMap<String, RootInfo>,
@@ -3281,8 +3368,9 @@ struct EdgeFacts<'a> {
     flag_guards: &'a FlagGuards,
 }
 
-/// On the NULL edge, clear the tested results and restore the original
-/// allocations of failed realloc calls. A flag can also rule out an allocation.
+/// On the edge where the tested value is NULL or in an error band, clear the tested
+/// results and restore the original allocations of failed realloc calls. A flag can
+/// also rule out an allocation.
 fn refine_null_edge(
     blk: &BasicBlock,
     target: &str,
