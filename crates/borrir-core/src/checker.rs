@@ -1,5 +1,6 @@
 //! Affine ownership, borrow checking, and Non-Lexical Lifetimes (NLL) over LLVM IR CFGs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ast::{
@@ -387,6 +388,46 @@ impl<'a> CallSite<'a> {
     }
 }
 
+/// Rewrites `inttoptr (ptrtoint %p)` into a pointer cast of `%p`.
+///
+/// C code that casts a pointer to `uintptr_t` and back (the kernel's `rcu_assign_pointer()`)
+/// still holds the same pointer, so the result keeps the provenance of `%p`. An `inttoptr`
+/// of any other integer is left alone and still reports W0001.
+fn fold_int_round_trips(func: &Function) -> Cow<'_, Function> {
+    let sources: HashMap<&str, &str> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| match (&i.result, &i.kind) {
+            (Some(r), InstKind::PtrToInt { src }) => Some((r.as_str(), src.as_str())),
+            _ => None,
+        })
+        .collect();
+    let folds = |i: &Instruction| match &i.kind {
+        InstKind::IntToPtr { src } => sources.get(src.as_str()).map(|p| p.to_string()),
+        _ => None,
+    };
+    if !func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| folds(i).is_some())
+    {
+        return Cow::Borrowed(func);
+    }
+    let mut folded = func.clone();
+    for inst in folded.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+        if let Some(src) = folds(inst) {
+            inst.kind = InstKind::BitCast {
+                src,
+                src_is_ptr: true,
+                dst_is_ptr: true,
+            };
+        }
+    }
+    Cow::Owned(folded)
+}
+
 pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> CheckResult {
     let callees = build_callee_table(module);
     let globals: HashMap<String, bool> = module
@@ -405,6 +446,7 @@ pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> 
             .iter()
             .map(|b| b.instructions.len())
             .sum::<usize>();
+        let func = &fold_int_round_trips(func);
         let (f_diags, f_graph) = Analysis::run(func, &callees, &globals, opts);
         diagnostics.extend(f_diags);
         graphs.push(f_graph);

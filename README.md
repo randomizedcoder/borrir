@@ -69,10 +69,10 @@ error[E0001]: use of moved pointer `%buf` (root `%buf`)
 
 `borrir-core` parses each function into a control-flow graph, tracks pointer
 provenance through `alloca`, allocators (`noalias ptr` / `@libir_alloc`),
-`getelementptr`, `bitcast`, `phi`, `select`, and `load` through a
-single-assignment stack slot or through a field of a heap object the function
-allocated, computes backward SSA liveness for Non-Lexical Lifetimes, and runs
-a forward fixed-point dataflow analysis over the CFG.
+`getelementptr`, `bitcast`, `phi`, `select`, an `inttoptr` of a `ptrtoint`,
+and `load` through a single-assignment stack slot or through a field of a heap
+object the function allocated, computes backward SSA liveness for Non-Lexical
+Lifetimes, and runs a forward fixed-point dataflow analysis over the CFG.
 
 | Code    | Rule                         | Description                                                            |
 | ------- | ---------------------------- | ---------------------------------------------------------------------- |

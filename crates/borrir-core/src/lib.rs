@@ -3780,4 +3780,143 @@ entry:
             .collect();
         assert_eq!(got, Vec::<&str>::new());
     }
+
+    #[test]
+    fn inttoptr_of_a_ptrtoint_keeps_the_pointer() {
+        // The kernel's `rcu_assign_pointer()` casts through `uintptr_t` before the store.
+        struct Case {
+            description: &'static str,
+            ir: &'static str,
+            expected: &'static [&'static str],
+        }
+        let cases = [
+            Case {
+                description: "store of a round-tripped pointer hands the allocation off",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(ptr %slot) {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  store volatile ptr %q, ptr %slot
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "returning a round-tripped pointer is not a leak",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define ptr @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  ret ptr %q
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a round trip that is never stored still leaks",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  store i64 1, ptr %q
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "free then use through a round trip is reported like any derived pointer",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  call void @free(ptr %p)
+  store i64 1, ptr %q
+  ret void
+}
+"#,
+                expected: &["E0006", "E0002"],
+            },
+            Case {
+                description: "freeing the round-tripped pointer releases the allocation",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  call void @free(ptr %q)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "arithmetic on the integer still loses provenance",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(ptr %slot) {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %t = or i64 %i, 1
+  %q = inttoptr i64 %t to ptr
+  store ptr %q, ptr %slot
+  ret void
+}
+"#,
+                expected: &["W0001", "E0007"],
+            },
+            Case {
+                description: "an integer argument still loses provenance",
+                ir: r#"
+define void @f(i64 %i) {
+entry:
+  %q = inttoptr i64 %i to ptr
+  store i64 1, ptr %q
+  ret void
+}
+"#,
+                expected: &["W0001"],
+            },
+            Case {
+                description: "round trip of a parameter reports nothing",
+                ir: r#"
+define void @f(ptr %p, ptr %slot) {
+entry:
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  store ptr %q, ptr %slot
+  ret void
+}
+"#,
+                expected: &[],
+            },
+        ];
+        for c in &cases {
+            assert_eq!(codes(c.ir), c.expected, "{}", c.description);
+        }
+    }
 }
