@@ -1345,7 +1345,7 @@ out:
                 expected: &["E0007"],
             },
             Case {
-                description: "phi of two allocations is not refined",
+                description: "NULL test of a phi of two allocations decides both",
                 ir: r#"
 declare noalias ptr @malloc(i64)
 declare void @free(ptr)
@@ -1370,7 +1370,146 @@ out:
   ret void
 }
 "#,
+                expected: &[],
+            },
+            Case {
+                description: "phi of two allocations stored after a NULL test is handed off",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define i32 @f(i1 %c, ptr %slot) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  %p = call noalias ptr @malloc(i64 4096)
+  br label %join
+b:
+  %r = call noalias ptr @malloc(i64 16)
+  br label %join
+join:
+  %q = phi ptr [ %p, %a ], [ %r, %b ]
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %fail, label %use
+use:
+  store ptr %q, ptr %slot
+  ret i32 0
+fail:
+  ret i32 1
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "NULL test of a phi of phis of allocations and null decides all",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %on, i1 %c) {
+entry:
+  br i1 %on, label %pick, label %none
+pick:
+  br i1 %c, label %a, label %b
+a:
+  %p = call noalias ptr @malloc(i64 4096)
+  br label %merge
+b:
+  %r = call noalias ptr @malloc(i64 16)
+  br label %merge
+merge:
+  %m = phi ptr [ %p, %a ], [ %r, %b ]
+  br label %join
+none:
+  br label %join
+join:
+  %q = phi ptr [ %m, %merge ], [ null, %none ]
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %out, label %use
+use:
+  call void @free(ptr %q)
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "second allocation made while the first is live still leaks the first",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c) {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  br i1 %c, label %a, label %join
+a:
+  %r = call noalias ptr @malloc(i64 4)
+  br label %join
+join:
+  %q = phi ptr [ %p, %entry ], [ %r, %a ]
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %out, label %use
+use:
+  call void @free(ptr %q)
+  br label %out
+out:
+  ret void
+}
+"#,
                 expected: &["E0007", "E0007"],
+            },
+            Case {
+                description: "phi of two allocations that is never freed still leaks both",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(i1 %c) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  %p = call noalias ptr @malloc(i64 4)
+  br label %join
+b:
+  %r = call noalias ptr @malloc(i64 4)
+  br label %join
+join:
+  %q = phi ptr [ %p, %a ], [ %r, %b ]
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %out, label %use
+use:
+  store i32 1, ptr %q
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &["E0007", "E0007"],
+            },
+            Case {
+                description: "phi that merges a parameter is not refined",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, ptr %given) {
+entry:
+  br i1 %c, label %a, label %join
+a:
+  %p = call noalias ptr @malloc(i64 4)
+  br label %join
+join:
+  %q = phi ptr [ %p, %a ], [ %given, %entry ]
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %out, label %use
+use:
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &["E0007"],
             },
             Case {
                 description: "phi of null and an allocation made before the branch still leaks",

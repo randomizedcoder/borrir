@@ -653,7 +653,7 @@ struct Analysis<'a> {
     derived_from: HashMap<&'a str, &'a str>,
     use_spans: HashMap<String, Span>,
     /// NULL tests of heap roots, keyed by the condition register; see `build`.
-    null_tests: HashMap<String, (String, bool)>,
+    null_tests: HashMap<String, (Vec<String>, bool)>,
     /// Realloc results, each with the root the realloc replaces; see `build`.
     realloc_links: HashMap<String, String>,
     /// Registers loaded from a heap field that a callee may have changed, each with the
@@ -1079,7 +1079,7 @@ impl<'a> Analysis<'a> {
         // replace, so the NULL edge of a failed realloc gives the old one back.
         // A NULL test of a pointer loaded from a followed slot tests the register
         // that slot holds, which is how clang -O0 spells `if (!p)`.
-        let mut null_tests: HashMap<String, (String, bool)> = HashMap::new();
+        let mut null_tests: HashMap<String, (Vec<String>, bool)> = HashMap::new();
         let mut realloc_links: HashMap<String, String> = HashMap::new();
         for blk in &func.blocks {
             for inst in &blk.instructions {
@@ -1087,10 +1087,10 @@ impl<'a> Analysis<'a> {
                 match &inst.kind {
                     InstKind::PtrNullCmp { ptr, eq } => {
                         let tested = copied_register(&slot_copies, ptr);
-                        if let Some(root) =
-                            null_tested_root(func, &roots, &block_index, &succs, tested)
+                        if let Some(tested_roots) =
+                            null_tested_roots(func, &roots, &block_index, &succs, tested)
                         {
-                            null_tests.insert(res.clone(), (root, *eq));
+                            null_tests.insert(res.clone(), (tested_roots, *eq));
                         }
                     }
                     InstKind::Call { callee, args, .. } => {
@@ -2993,63 +2993,81 @@ impl<'a, 'c> HeapFields<'a, 'c> {
 /// Spelling of the null pointer constant as an instruction operand.
 const NULL_OPERAND: &str = "null";
 
-/// The heap root a NULL test of `ptr` decides: `ptr` itself, or the one root
-/// a pointer phi merges with `null` (`p = cond ? malloc(n) : NULL`).
-fn null_tested_root(
+/// The heap roots a NULL test of `ptr` decides: `ptr` itself, or every root that pointer phis
+/// merge into `ptr`, with or without `null` (`p = cond ? malloc(n) : NULL`, or the two calls
+/// of `p = big ? vmalloc(n) : malloc(n)`).
+fn null_tested_roots(
     func: &Function,
     roots: &BTreeMap<String, RootInfo>,
     block_index: &HashMap<String, usize>,
     succs: &[Vec<usize>],
     ptr: &str,
-) -> Option<String> {
+) -> Option<Vec<String>> {
     if is_heap_root(roots, ptr) {
-        return Some(ptr.to_string());
+        return Some(vec![ptr.to_string()]);
     }
 
-    // Find the phi that defines `ptr` and the one root its non-null incoming
-    // values name.
-    let incoming = func
+    // Walk the phis that define `ptr` down to the values they merge: each is a heap root or
+    // `null`, and comes in on one edge.
+    let phis: HashMap<&str, &Vec<(String, String)>> = func
         .blocks
         .iter()
         .flat_map(|b| &b.instructions)
-        .find_map(|i| match (&i.result, &i.kind) {
-            (Some(r), InstKind::Phi { incoming, .. }) if r == ptr => Some(incoming),
+        .filter_map(|i| match (&i.result, &i.kind) {
+            (Some(r), InstKind::Phi { incoming, .. }) => Some((r.as_str(), incoming)),
             _ => None,
+        })
+        .collect();
+    let mut leaves: Vec<(&str, &str)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut work = vec![ptr];
+    while let Some(phi) = work.pop() {
+        if !seen.insert(phi) {
+            continue;
+        }
+        for (val, label) in phis.get(phi)?.iter() {
+            if phis.contains_key(val.as_str()) {
+                work.push(val);
+            } else if val == NULL_OPERAND || is_heap_root(roots, val) {
+                leaves.push((val, label));
+            } else {
+                return None;
+            }
+        }
+    }
+    let mut tested: Vec<String> = Vec::new();
+    for (val, _) in &leaves {
+        if *val != NULL_OPERAND && !tested.iter().any(|r| r == val) {
+            tested.push(val.to_string());
+        }
+    }
+    if tested.is_empty() {
+        return None;
+    }
+
+    // A NULL `ptr` says a root owns nothing only when its allocating call cannot have run
+    // before an edge that feeds the phis another value. `m = malloc(n); p = c ? m : NULL;
+    // if (!p) return;` still owns `m` on the `NULL` edge, so those phis decide nothing
+    // about `m`. The same holds for a second root allocated while the first is live.
+    for root in &tested {
+        let alloc_block = func.blocks.iter().position(|b| {
+            b.instructions
+                .iter()
+                .any(|i| i.result.as_deref() == Some(root.as_str()))
         })?;
-    let mut vals = incoming
-        .iter()
-        .map(|(v, _)| v.as_str())
-        .filter(|v| *v != NULL_OPERAND);
-    let root = vals.next()?;
-    if !is_heap_root(roots, root) || !vals.all(|v| v == root) {
-        return None;
+        let after_alloc = blocks_reachable_from(alloc_block, succs);
+        let other_value_after_alloc = leaves.iter().filter(|(v, _)| v != root).any(|(_, label)| {
+            block_index
+                .get(*label)
+                .map(|bi| after_alloc.contains(bi))
+                .unwrap_or(true)
+        });
+        if other_value_after_alloc {
+            return None;
+        }
     }
 
-    // A null phi says the root owns nothing only when the allocating call
-    // cannot have run before an edge that feeds the phi a literal `null`.
-    // `m = malloc(n); p = c ? m : NULL; if (!p) return;` still owns `m` on
-    // the `NULL` edge, so that phi decides nothing about `m`.
-    let alloc_block = func.blocks.iter().position(|b| {
-        b.instructions
-            .iter()
-            .any(|i| i.result.as_deref() == Some(root))
-    })?;
-    let after_alloc = blocks_reachable_from(alloc_block, succs);
-    let null_edge_after_alloc =
-        incoming
-            .iter()
-            .filter(|(v, _)| v == NULL_OPERAND)
-            .any(|(_, label)| {
-                block_index
-                    .get(label)
-                    .map(|bi| after_alloc.contains(bi))
-                    .unwrap_or(true)
-            });
-    if null_edge_after_alloc {
-        return None;
-    }
-
-    Some(root.to_string())
+    Some(tested)
 }
 
 /// Indices of the blocks control can be in once it has entered block `start`:
@@ -3069,12 +3087,12 @@ fn blocks_reachable_from(start: usize, succs: &[Vec<usize>]) -> HashSet<usize> {
 
 /// State carried along the CFG edge `blk -> target`, where `blk` starts in
 /// `in_state` and ends in `state`. On the NULL edge of a `br` on a NULL test,
-/// the tested root is `Null`; if that root is a realloc result, the pointer
+/// the tested roots are `Null`; if the one tested root is a realloc result, the pointer
 /// the realloc would have replaced is what that pointer was before the call.
 fn refine_null_edge(
     blk: &BasicBlock,
     target: &str,
-    null_tests: &HashMap<String, (String, bool)>,
+    null_tests: &HashMap<String, (Vec<String>, bool)>,
     realloc_links: &HashMap<String, String>,
     transfer: &Transfer,
     in_state: &BTreeMap<String, OwnState>,
@@ -3087,7 +3105,7 @@ fn refine_null_edge(
     else {
         return state.clone();
     };
-    let Some((root, null_when_true)) = null_tests.get(cond.as_str()) else {
+    let Some((tested, null_when_true)) = null_tests.get(cond.as_str()) else {
         return state.clone();
     };
     if targets.len() != 2 || targets[0] == targets[1] {
@@ -3102,9 +3120,15 @@ fn refine_null_edge(
         return state.clone();
     }
     let mut out = state.clone();
-    if out.contains_key(root) {
-        out.insert(root.clone(), OwnState::Null);
+    for root in tested {
+        if out.contains_key(root) {
+            out.insert(root.clone(), OwnState::Null);
+        }
     }
+    // Only a NULL test of the realloc result itself tells what the realloc left behind.
+    let [root] = tested.as_slice() else {
+        return out;
+    };
 
     // A failed realloc leaves its argument untouched, so the old pointer is again owned,
     // held by an object, or handed off, as before the call. A realloc in an earlier block
