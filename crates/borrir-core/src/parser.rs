@@ -2,8 +2,8 @@
 //! and `borrIR` ownership attributes/metadata.
 
 use crate::ast::{
-    BasicBlock, CallArg, Function, FunctionDecl, Global, InstKind, Instruction, Module, Param,
-    PointerLayout, PtrAttrs, Span,
+    BasicBlock, CallArg, Function, FunctionDecl, Global, InstKind, Instruction, IntComparison,
+    Module, Param, PointerLayout, PtrAttrs, Span,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -515,7 +515,7 @@ fn parse_instruction(
         parse_switch(rhs)
     } else if rhs == "unreachable" {
         InstKind::Unreachable
-    } else if let Some(k) = parse_ptr_null_cmp(rhs) {
+    } else if let Some(k) = parse_ptr_null_cmp(rhs).or_else(|| parse_integer_test(rhs)) {
         k
     } else {
         let opcode = rhs.split_whitespace().next().unwrap_or("");
@@ -1171,6 +1171,79 @@ fn parse_ptr_null_cmp(rhs: &str) -> Option<InstKind> {
         ptr: ptr.to_string(),
         eq,
     })
+}
+
+/// Parse flag operations from the complete statement, after removing comments
+/// and metadata. The diagnostic span may contain only the first source line.
+fn parse_integer_test(rhs: &str) -> Option<InstKind> {
+    let (op, rest) = rhs.split_once(char::is_whitespace)?;
+    let zero_test = |src: &str, inverted| {
+        src.starts_with('%').then(|| InstKind::ZeroTest {
+            src: src.to_string(),
+            inverted,
+        })
+    };
+    match op {
+        "zext" | "sext" | "trunc" => {
+            let (input, _) = rest.split_once(" to ")?;
+            let mut words = input.split_whitespace();
+            let mut ty = words.next()?;
+            let mut nuw = false;
+            while matches!(ty, "nuw" | "nsw" | "nneg") {
+                nuw |= ty == "nuw";
+                ty = words.next()?;
+            }
+            if (op == "trunc" && !nuw) || !ty.starts_with('i') {
+                return None;
+            }
+            zero_test(words.next()?, false)
+        }
+        "xor" | "icmp" => {
+            let (left, right) = rest.split_once(',')?;
+            let mut words = left.split_whitespace();
+            let predicate = if op == "icmp" { words.next()? } else { "xor" };
+            let bits = words.next()?.strip_prefix('i')?.parse::<u32>().ok()?;
+            let lhs = words.next()?;
+            if words.next().is_some() {
+                return None;
+            }
+            let (src, literal, constant_first) = match (lhs, right.trim()) {
+                (a, b) if a.starts_with('%') => (a, b, false),
+                (a, b) if b.starts_with('%') => (b, a, true),
+                _ => return None,
+            };
+            let constant = match literal {
+                "true" if bits == 1 => "1",
+                "false" if bits == 1 => "0",
+                n => {
+                    let digits = n.strip_prefix('-').unwrap_or(n);
+                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    n
+                }
+            };
+            if op == "xor" {
+                if bits != 1 || constant != "1" {
+                    return None;
+                }
+                return zero_test(src, true);
+            }
+            if constant == "0" && matches!(predicate, "eq" | "ne") {
+                return zero_test(src, predicate == "eq");
+            }
+            Some(InstKind::IntCmp {
+                src: src.to_string(),
+                comparison: IntComparison {
+                    predicate: predicate.to_string(),
+                    bits,
+                    constant: constant.to_string(),
+                    constant_first,
+                },
+            })
+        }
+        _ => None,
+    }
 }
 
 fn parse_br(rhs: &str) -> InstKind {

@@ -47,3 +47,24 @@ fn pointer_copies() {
         &[("@trunc", "W0001"), ("@trunc", "E0007")],
     );
 }
+
+#[test]
+fn flag_guarded_allocations() {
+    check_fixture(
+        include_str!("ir/flags.ll"),
+        &[
+            ("@different_constants", "E0007"),
+            ("@two_parameters", "E0007"),
+            ("@never_freed", "E0007"),
+            ("@other_parameter", "E0007"),
+            ("@read_twice", "E0007"),
+            ("@not_dominated", "E0007"),
+            ("@nonzero_constant", "E0007"),
+            ("@multiline", "E0007"),
+            ("@comment", "E0007"),
+            ("@reversed_operands", "E0007"),
+            ("@different_predicates", "E0007"),
+            ("@truncated", "E0007"),
+        ],
+    );
+}

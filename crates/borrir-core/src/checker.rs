@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ast::{
-    BasicBlock, CallArg, Function, FunctionDecl, InstKind, Instruction, Module, Param,
+    BasicBlock, CallArg, Function, FunctionDecl, InstKind, Instruction, IntComparison, Module,
     PointerLayout, PtrAttrs, Span,
 };
 use crate::diag::{
@@ -3006,8 +3006,13 @@ impl<'a, 'c> HeapFields<'a, 'c> {
     }
 }
 
-/// Heap roots whose allocating call runs only when an integer parameter is non-zero, or
-/// only when it is zero.
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+enum Flag {
+    Parameter(String),
+    Comparison(String, IntComparison),
+}
+
+/// Heap roots allocated only on one side of a stable flag test.
 ///
 /// `new = on ? malloc(n) : NULL; ... if (on) { free(new); return; } ... return;` tests the
 /// flag twice. On the path where the second test finds `on` zero, nothing was allocated,
@@ -3019,9 +3024,9 @@ struct FlagGuards {
     /// Condition register -> the flag it tests, and whether the register is true when the
     /// flag is non-zero. A flag is an integer parameter, or a comparison of one with a
     /// constant.
-    truth: HashMap<String, (String, bool)>,
+    truth: HashMap<String, (Flag, bool)>,
     /// Flag -> roots allocated only when it is non-zero (`true`) or zero (`false`).
-    guarded: HashMap<String, Vec<(String, bool)>>,
+    guarded: HashMap<Flag, Vec<(String, bool)>>,
 }
 
 impl FlagGuards {
@@ -3033,12 +3038,12 @@ impl FlagGuards {
     ) -> Self {
         // Registers that are zero exactly when an integer parameter is zero: the parameter,
         // a widening of one, or a comparison of one with zero. Any other comparison of a
-        // parameter with a constant (`sel >= 0`) is a flag of its own, named by its text.
-        let mut truth: HashMap<String, (String, bool)> = func
+        // parameter with a constant (`sel >= 0`) is a flag of its own.
+        let mut truth: HashMap<String, (Flag, bool)> = func
             .params
             .iter()
             .filter(|p| !p.is_ptr)
-            .map(|p| (p.name.clone(), (p.name.clone(), true)))
+            .map(|p| (p.name.clone(), (Flag::Parameter(p.name.clone()), true)))
             .collect();
         if truth.is_empty() {
             return Self::default();
@@ -3050,13 +3055,19 @@ impl FlagGuards {
                 if truth.contains_key(res) {
                     continue;
                 }
-                if let Some((src, same)) = zero_test_source(inst)
-                    && let Some((param, pol)) = truth.get(src).cloned()
-                {
-                    truth.insert(res.clone(), (param, pol == same));
-                    changed = true;
-                } else if let Some(test) = constant_test_of_param(inst, &func.params) {
-                    truth.insert(res.clone(), (test, true));
+                let flag = match &inst.kind {
+                    InstKind::ZeroTest { src, inverted } => truth
+                        .get(src)
+                        .map(|(flag, pol)| (flag.clone(), pol != inverted)),
+                    InstKind::IntCmp { src, comparison }
+                        if func.params.iter().any(|p| !p.is_ptr && p.name == *src) =>
+                    {
+                        Some((Flag::Comparison(src.clone(), comparison.clone()), true))
+                    }
+                    _ => None,
+                };
+                if let Some(flag) = flag {
+                    truth.insert(res.clone(), flag);
                     changed = true;
                 }
             }
@@ -3077,7 +3088,7 @@ impl FlagGuards {
                 is_heap_root(roots, r).then_some((r, bi))
             })
             .collect();
-        let mut guarded: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+        let mut guarded: HashMap<Flag, Vec<(String, bool)>> = HashMap::new();
         if alloc_block.is_empty() {
             return Self { truth, guarded };
         }
@@ -3088,7 +3099,7 @@ impl FlagGuards {
             else {
                 continue;
             };
-            let Some((param, pol)) = truth.get(cond) else {
+            let Some((flag, pol)) = truth.get(cond) else {
                 continue;
             };
             if succs[bi].len() != 2 || succs[bi][0] == succs[bi][1] {
@@ -3102,7 +3113,7 @@ impl FlagGuards {
                 for (root, ab) in &alloc_block {
                     if !outside.contains(ab) {
                         guarded
-                            .entry(param.clone())
+                            .entry(flag.clone())
                             .or_default()
                             .push((root.to_string(), *pol == taken));
                     }
@@ -3121,7 +3132,7 @@ impl FlagGuards {
     fn never_allocated<'a>(&'a self, cond: &str, taken: bool) -> impl Iterator<Item = &'a str> {
         self.truth
             .get(cond)
-            .and_then(|(param, pol)| Some((self.guarded.get(param)?, *pol == taken)))
+            .and_then(|(flag, pol)| Some((self.guarded.get(flag)?, *pol == taken)))
             .into_iter()
             .flat_map(|(list, nonzero)| {
                 list.iter()
@@ -3129,65 +3140,6 @@ impl FlagGuards {
                     .map(|(root, _)| root.as_str())
             })
     }
-}
-
-/// The register `inst` tests for zero, and whether the result is non-zero exactly when that
-/// register is: `zext`/`sext`, a `trunc nuw`, `icmp ne %x, 0` (same) or `icmp eq %x, 0` and
-/// `xor i1 %x, true` (opposite).
-fn zero_test_source(inst: &Instruction) -> Option<(&str, bool)> {
-    let InstKind::Other { opcode, operands } = &inst.kind else {
-        return None;
-    };
-    let [src] = operands.as_slice() else {
-        return None;
-    };
-    let text = inst.span.text.as_str();
-    let rhs = text.split_once(" = ").map(|(_, r)| r).unwrap_or(text);
-    let rhs = rhs.split(", !").next().unwrap_or(rhs).trim();
-    match opcode.as_str() {
-        "zext" | "sext" => Some((src, true)),
-        "trunc" if rhs.starts_with("trunc nuw ") => Some((src, true)),
-        "icmp" if rhs.ends_with(", 0") || rhs.ends_with(", false") => {
-            if rhs.starts_with("icmp ne ") {
-                Some((src, true))
-            } else if rhs.starts_with("icmp eq ") {
-                Some((src, false))
-            } else {
-                None
-            }
-        }
-        "xor" if rhs.starts_with("xor i1 ") && rhs.ends_with(", true") => Some((src, false)),
-        _ => None,
-    }
-}
-
-/// Names the test when `inst` compares an integer parameter with a constant: `icmp sge i32
-/// %sel, 0` is `%sel: icmp sge i32 _, 0`. Two such comparisons with the same name have the
-/// same result, since a parameter is one value for the whole call.
-fn constant_test_of_param(inst: &Instruction, params: &[Param]) -> Option<String> {
-    let InstKind::Other { opcode, operands } = &inst.kind else {
-        return None;
-    };
-    let [src] = operands.as_slice() else {
-        return None;
-    };
-    if opcode != "icmp" || !params.iter().any(|p| !p.is_ptr && p.name == *src) {
-        return None;
-    }
-    let text = inst.span.text.as_str();
-    let rhs = text.split_once(" = ").map(|(_, r)| r).unwrap_or(text);
-    let rhs = rhs.split(", !").next().unwrap_or(rhs).trim();
-    let shape: Vec<&str> = rhs
-        .split_whitespace()
-        .map(|tok| {
-            if tok.trim_end_matches(',') == src {
-                if tok.ends_with(',') { "_," } else { "_" }
-            } else {
-                tok
-            }
-        })
-        .collect();
-    Some(format!("{src}: {}", shape.join(" ")))
 }
 
 /// Indices of the blocks reachable from `start` without passing through `avoid`.
