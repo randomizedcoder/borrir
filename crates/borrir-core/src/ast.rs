@@ -1,5 +1,7 @@
 //! Source spans and AST types for parsed textual LLVM IR modules.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 /// A 1-based line and column span within an LLVM IR source file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Span {
@@ -129,12 +131,14 @@ pub enum InstKind {
     },
     IntToPtr {
         src: String,
+        address_space: Option<u32>,
         /// The pointer this integer was cast from, when `src` is a full-width `ptrtoint` of
         /// one: the result is then a copy of that pointer. Filled in by the checker.
         copy_of: Option<String>,
     },
     PtrToInt {
         src: String,
+        address_space: Option<u32>,
         /// Width of the integer result (`i64` is 64); `None` for a vector or unknown type.
         bits: Option<u32>,
     },
@@ -218,7 +222,7 @@ impl Instruction {
             InstKind::BitCast { src, .. } | InstKind::PtrToInt { src, .. } => {
                 push_reg(&mut out, src)
             }
-            InstKind::IntToPtr { src, copy_of } => {
+            InstKind::IntToPtr { src, copy_of, .. } => {
                 push_reg(&mut out, src);
                 if let Some(p) = copy_of {
                     push_reg(&mut out, p);
@@ -330,8 +334,32 @@ pub struct Function {
     pub span: Span,
 }
 
+/// Pointer representations specified by the module's target data layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PointerLayout {
+    pub widths: BTreeMap<u32, u32>,
+    pub non_integral: BTreeSet<u32>,
+}
+
+impl PointerLayout {
+    /// Unspecified address spaces inherit the default pointer representation.
+    pub fn integer_width(&self, space: u32) -> Option<u32> {
+        if self.non_integral.contains(&space) {
+            return None;
+        }
+        Some(
+            self.widths
+                .get(&space)
+                .or_else(|| self.widths.get(&0))
+                .copied()
+                .unwrap_or(64),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Module {
+    pub pointers: PointerLayout,
     pub globals: Vec<Global>,
     pub decls: Vec<FunctionDecl>,
     pub functions: Vec<Function>,

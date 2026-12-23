@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ast::{
-    BasicBlock, CallArg, Function, FunctionDecl, InstKind, Instruction, Module, Param, PtrAttrs,
-    Span,
+    BasicBlock, CallArg, Function, FunctionDecl, InstKind, Instruction, Module, Param,
+    PointerLayout, PtrAttrs, Span,
 };
 use crate::diag::{
     BlockNode, CfgEdge, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary,
@@ -395,9 +395,9 @@ impl<'a> CallSite<'a> {
 /// still holds the same pointer, so the result keeps the provenance of `%p`. Like a `phi`, it
 /// is a second name for the pointer and not a borrow of it. An `inttoptr` of any other
 /// integer is left alone and still reports W0001, as is a round trip through an integer
-/// narrower than a pointer, which truncates.
-fn mark_int_round_trips(func: &Function) -> Cow<'_, Function> {
-    let sources: HashMap<&str, &str> = func
+/// narrower than the pointer, a change of address space, or a non-integral pointer.
+fn mark_int_round_trips<'a>(func: &'a Function, layout: &PointerLayout) -> Cow<'a, Function> {
+    let sources: HashMap<_, _> = func
         .blocks
         .iter()
         .flat_map(|b| &b.instructions)
@@ -407,13 +407,20 @@ fn mark_int_round_trips(func: &Function) -> Cow<'_, Function> {
                 InstKind::PtrToInt {
                     src,
                     bits: Some(bits),
+                    address_space: Some(space),
                 },
-            ) if *bits >= POINTER_BITS => Some((r.as_str(), src.as_str())),
+            ) if *bits >= layout.integer_width(*space)? => {
+                Some(((r.as_str(), *space), src.as_str()))
+            }
             _ => None,
         })
         .collect();
     let copied = |i: &Instruction| match &i.kind {
-        InstKind::IntToPtr { src, .. } => sources.get(src.as_str()).map(|p| p.to_string()),
+        InstKind::IntToPtr {
+            src,
+            address_space: Some(space),
+            ..
+        } => sources.get(&(src.as_str(), *space)).copied(),
         _ => None,
     };
     if !func
@@ -429,7 +436,7 @@ fn mark_int_round_trips(func: &Function) -> Cow<'_, Function> {
         if let Some(p) = copied(inst)
             && let InstKind::IntToPtr { copy_of, .. } = &mut inst.kind
         {
-            *copy_of = Some(p);
+            *copy_of = Some(p.to_string());
         }
     }
     Cow::Owned(marked)
@@ -453,7 +460,7 @@ pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> 
             .iter()
             .map(|b| b.instructions.len())
             .sum::<usize>();
-        let func = &mark_int_round_trips(func);
+        let func = &mark_int_round_trips(func, &module.pointers);
         let (f_diags, f_graph) = Analysis::run(func, &callees, &globals, opts);
         diagnostics.extend(f_diags);
         graphs.push(f_graph);
@@ -649,7 +656,9 @@ struct Analysis<'a> {
     roots: BTreeMap<String, RootInfo>,
     prov: HashMap<String, Provenance>,
     loans: BTreeMap<String, Loan>,
-    /// GEP / bitcast result -> the pointer it was derived from.
+    /// Exact copies, including lossless integer round trips and followed loads.
+    copies: HashMap<&'a str, &'a str>,
+    /// Exact copies and pointers derived by GEP / bitcast.
     derived_from: HashMap<&'a str, &'a str>,
     use_spans: HashMap<String, Span>,
     /// NULL tests of heap roots, keyed by the condition register; see `build`.
@@ -728,7 +737,7 @@ impl<'a> Analysis<'a> {
         // BTreeMap keeps loan iteration order stable across runs (diagnostics must be deterministic).
         let mut loans_by_reg: BTreeMap<String, Loan> = BTreeMap::new();
         // GEP / bitcast result -> the pointer it was derived from.
-        let derived_from: HashMap<&str, &str> = func
+        let mut derived_from: HashMap<&str, &str> = func
             .blocks
             .iter()
             .flat_map(|b| &b.instructions)
@@ -884,22 +893,25 @@ impl<'a> Analysis<'a> {
             .filter_map(|(slot, val)| Some((slot, val?)))
             .collect();
 
-        // A pointer loaded from a followed slot is an exact copy of the one register that slot
-        // receives. `slot_copies` maps the result of each such load to that register.
-        let mut slot_copies: HashMap<&str, &str> = HashMap::new();
-        for inst in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
-            let (
-                Some(res),
+        // Both lossless round trips and loads from followed slots preserve
+        // the identity of the source register, including its incoming phi edge.
+        let mut copies: HashMap<&str, &str> = HashMap::new();
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let Some(res) = inst.result.as_deref() else {
+                continue;
+            };
+            let source = match &inst.kind {
                 InstKind::Load {
                     ptr,
                     loads_ptr: true,
-                },
-            ) = (&inst.result, &inst.kind)
-            else {
-                continue;
+                } => followed_slots.get(ptr.as_str()).copied(),
+                InstKind::IntToPtr {
+                    copy_of: Some(p), ..
+                } => Some(p.as_str()),
+                _ => None,
             };
-            if let Some(v) = followed_slots.get(ptr.as_str()) {
-                slot_copies.insert(res.as_str(), *v);
+            if let Some(src) = source {
+                copies.insert(res, src);
             }
         }
 
@@ -916,26 +928,28 @@ impl<'a> Analysis<'a> {
             ..opts.clone()
         };
         let clobbered_loads = loop {
-            let known = slot_copies.len();
+            let known = copies.len();
             let found = HeapFields::new(
                 func,
                 &roots,
                 callees,
                 &declared_opts,
-                &slot_copies,
+                &copies,
                 &followed_slots,
             )
             .loads(&succs);
-            slot_copies.extend(found.exact);
-            if slot_copies.len() == known {
+            copies.extend(found.exact);
+            if copies.len() == known {
                 break found.clobbered;
             }
         };
 
+        derived_from.extend(&copies);
+
         // Every register that holds a clobbered load: the load itself, or an exact copy of it.
         let mut maybe_replaced: HashMap<String, String> = HashMap::new();
-        for reg in clobbered_loads.keys().chain(slot_copies.keys()) {
-            if let Some(stored) = clobbered_loads.get(copied_register(&slot_copies, reg)) {
+        for reg in clobbered_loads.keys().chain(copies.keys()) {
+            if let Some(stored) = clobbered_loads.get(copied_register(&copies, reg)) {
                 maybe_replaced.insert(reg.to_string(), stored.to_string());
             }
         }
@@ -956,9 +970,10 @@ impl<'a> Analysis<'a> {
                     let derived = match &inst.kind {
                         InstKind::Load {
                             loads_ptr: true, ..
-                        } => slot_copies
-                            .get(res.as_str())
-                            .and_then(|v| prov.get(*v).cloned()),
+                        }
+                        | InstKind::IntToPtr {
+                            copy_of: Some(_), ..
+                        } => copies.get(res.as_str()).and_then(|v| prov.get(*v).cloned()),
                         InstKind::GetElementPtr { base, indices, .. } => prov.get(base).map(|p| {
                             let mut np = p.clone();
                             if inst.meta.shared || inst.meta.readonly {
@@ -975,9 +990,6 @@ impl<'a> Analysis<'a> {
                         InstKind::BitCast {
                             src, dst_is_ptr, ..
                         } if *dst_is_ptr => prov.get(src).cloned(),
-                        InstKind::IntToPtr {
-                            copy_of: Some(p), ..
-                        } => prov.get(p).cloned(),
                         InstKind::Select {
                             true_val,
                             false_val,
@@ -1092,7 +1104,7 @@ impl<'a> Analysis<'a> {
                 let Some(res) = &inst.result else { continue };
                 match &inst.kind {
                     InstKind::PtrNullCmp { ptr, eq } => {
-                        let tested = copied_register(&slot_copies, ptr);
+                        let tested = copied_register(&copies, ptr);
                         if let Some(tested_roots) = null_tested_roots(
                             func,
                             &roots,
@@ -1100,6 +1112,7 @@ impl<'a> Analysis<'a> {
                             &succs,
                             tested,
                             &blk.label,
+                            &copies,
                         ) {
                             null_tests.insert(res.clone(), (tested_roots, *eq));
                         }
@@ -1205,6 +1218,7 @@ impl<'a> Analysis<'a> {
             roots,
             prov,
             loans: loans_by_reg,
+            copies,
             derived_from,
             use_spans,
             null_tests,
@@ -1535,11 +1549,9 @@ impl<'a> Analysis<'a> {
                         // Record move/free events for visualization.
                     }
                     InstKind::Ret { val, is_ptr } => {
-                        // A return block that only merges values (phis, then
-                        // `ret`) is checked once per incoming edge, with that
-                        // predecessor's state and that edge's phi value, so a
-                        // root freed on one path and returned on another is
-                        // neither "returned" nor "maybe freed" on both.
+                        // Check a block that only merges or copies values once per
+                        // incoming edge. A root freed on one path may be returned
+                        // on another.
                         for (view_val, view_state) in
                             self.return_views(bi, ii, val.as_ref(), &state)
                         {
@@ -1665,7 +1677,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// The (returned value, state) pairs to check the `ret` at instruction `ii` of block `bi`
-    /// against: one per incoming edge when only phis precede the `ret` in its block, else the
+    /// against: one per incoming edge when only phis and copies precede the `ret`, else the
     /// merged state as is.
     fn return_views(
         &self,
@@ -1676,10 +1688,13 @@ impl<'a> Analysis<'a> {
     ) -> Vec<(Option<String>, BTreeMap<String, OwnState>)> {
         let merged = || vec![(val.cloned(), state.clone())];
         let blk = &self.func.blocks[bi];
-        let only_phis = blk.instructions[..ii]
-            .iter()
-            .all(|i| matches!(i.kind, InstKind::Phi { .. }));
-        if !only_phis || self.preds[bi].is_empty() {
+        let transparent = blk.instructions[..ii].iter().all(|i| {
+            matches!(i.kind, InstKind::Phi { .. } | InstKind::PtrToInt { .. })
+                || i.result
+                    .as_deref()
+                    .is_some_and(|r| self.copies.contains_key(r))
+        });
+        if !transparent || self.preds[bi].is_empty() {
             return merged();
         }
         let mut views = Vec::new();
@@ -1699,10 +1714,11 @@ impl<'a> Analysis<'a> {
                 out,
             );
             let v = val.map(|v| {
+                let source = copied_register(&self.copies, v);
                 blk.instructions[..ii]
                     .iter()
                     .find_map(|i| match (&i.result, &i.kind) {
-                        (Some(r), InstKind::Phi { incoming, .. }) if r == v => incoming
+                        (Some(r), InstKind::Phi { incoming, .. }) if r == source => incoming
                             .iter()
                             .find(|(_, l)| *l == pred.label)
                             .map(|(x, _)| x.clone()),
@@ -2605,16 +2621,13 @@ fn constant_index_path(indices: &[String]) -> Option<String> {
     }
 }
 
-/// The register that `reg` is an exact copy of: `reg` itself, or, when `reg` is loaded from a
-/// followed stack slot, the register that slot holds, looked up again through `slot_copies`
-/// while that register is such a load too.
-fn copied_register<'a>(slot_copies: &HashMap<&'a str, &'a str>, reg: &'a str) -> &'a str {
+/// Follow chains of exact copies to their original SSA register.
+fn copied_register<'a>(copies: &HashMap<&'a str, &'a str>, reg: &'a str) -> &'a str {
     let mut cur = reg;
 
-    // A chain of copies visits each load at most once, so a longer walk is a cycle of slots
-    // that only hold each other's loads. The walk then ends on a load, which decides nothing.
-    for _ in 0..slot_copies.len() {
-        let Some(&source) = slot_copies.get(cur) else {
+    // Bound the walk even for cycles through stack slots.
+    for _ in 0..copies.len() {
+        let Some(&source) = copies.get(cur) else {
             break;
         };
         cur = source;
@@ -2711,7 +2724,7 @@ struct HeapFields<'a, 'c> {
     roots: &'c BTreeMap<String, RootInfo>,
     callees: &'a HashMap<String, CalleeSummary>,
     opts: &'c CheckOptions,
-    /// Loads already known to be an exact copy of a register.
+    /// Exact copies from loads and integer round trips.
     copies: &'c HashMap<&'a str, &'a str>,
     /// The instruction that defines each register.
     defs: HashMap<&'a str, &'a InstKind>,
@@ -3204,6 +3217,7 @@ fn null_tested_roots(
     succs: &[Vec<usize>],
     ptr: &str,
     test_block: &str,
+    copies: &HashMap<&str, &str>,
 ) -> Option<Vec<String>> {
     if is_heap_root(roots, ptr) {
         return Some(vec![ptr.to_string()]);
@@ -3237,7 +3251,8 @@ fn null_tested_roots(
             continue;
         }
         for (val, label) in phis.get(phi)?.1 {
-            if let Some(&(def, _)) = phis.get(val.as_str()) {
+            let val = copied_register(copies, val);
+            if let Some(&(def, _)) = phis.get(val) {
                 forwarded.push((def, *block_index.get(label)?));
                 work.push(val);
             } else if val == NULL_OPERAND || is_heap_root(roots, val) {

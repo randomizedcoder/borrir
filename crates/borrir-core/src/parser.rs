@@ -3,7 +3,7 @@
 
 use crate::ast::{
     BasicBlock, CallArg, Function, FunctionDecl, Global, InstKind, Instruction, Module, Param,
-    PtrAttrs, Span,
+    PointerLayout, PtrAttrs, Span,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +23,16 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
         let line_no = i + 1;
         let code = strip_comment(raw).trim();
         if code.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        if let Some(layout) = code
+            .strip_prefix("target")
+            .and_then(|s| s.trim_start().strip_prefix("datalayout"))
+            .and_then(|s| s.trim_start().strip_prefix('='))
+        {
+            module.pointers = parse_pointer_layout(layout.trim().trim_matches('"'));
             i += 1;
             continue;
         }
@@ -482,11 +492,13 @@ fn parse_instruction(
     } else if rhs.starts_with("inttoptr ") {
         InstKind::IntToPtr {
             src: extract_cast_src(rhs),
+            address_space: rhs.split_once(" to ").and_then(|(_, ty)| pointer_space(ty)),
             copy_of: None,
         }
     } else if rhs.starts_with("ptrtoint ") {
         InstKind::PtrToInt {
             src: extract_cast_src(rhs),
+            address_space: rhs.strip_prefix("ptrtoint ").and_then(pointer_space),
             bits: extract_cast_int_bits(rhs),
         }
     } else if rhs.starts_with("select ") {
@@ -786,6 +798,49 @@ fn parse_cast(rhs: &str) -> InstKind {
 fn extract_cast_src(rhs: &str) -> String {
     let (left, _) = rhs.split_once(" to ").unwrap_or((rhs, ""));
     left.split_whitespace().last().unwrap_or("").to_string()
+}
+
+fn parse_pointer_layout(layout: &str) -> PointerLayout {
+    let mut pointers = PointerLayout::default();
+    for spec in layout.split('-') {
+        if let Some(spaces) = spec.strip_prefix("ni:") {
+            pointers
+                .non_integral
+                .extend(spaces.split(':').filter_map(|s| s.parse::<u32>().ok()));
+        } else if let Some((space, sizes)) = spec.strip_prefix('p').and_then(|s| s.split_once(':'))
+        {
+            // Unstable pointers and pointers with external state cannot be
+            // reconstructed from the integer representation alone.
+            let number = space.trim_start_matches(['u', 'e']);
+            let Ok(id) = (if number.is_empty() { "0" } else { number }).parse::<u32>() else {
+                continue;
+            };
+            if number != space {
+                pointers.non_integral.insert(id);
+            }
+            if let Some(bits) = sizes.split(':').next().and_then(|s| s.parse().ok()) {
+                pointers.widths.insert(id, bits);
+            }
+        }
+    }
+    pointers
+}
+
+/// Read the address space of a scalar pointer, excluding vectors and unknown types.
+fn pointer_space(ty: &str) -> Option<u32> {
+    let mut words = ty.split_whitespace();
+    match words.next()? {
+        "ptr" => match words.next() {
+            Some(word) if word.starts_with("addrspace") => word
+                .strip_prefix("addrspace(")?
+                .strip_suffix(')')?
+                .parse()
+                .ok(),
+            _ => Some(0),
+        },
+        word if word.ends_with('*') => Some(0),
+        _ => None,
+    }
 }
 
 /// Width of the integer a cast produces (`ptrtoint ptr %p to i64` is 64).

@@ -28,3 +28,22 @@ fn merged_null() {
     );
     assert!(result.diagnostics[0].message.contains("`%p`"));
 }
+
+#[test]
+fn pointer_copies() {
+    check_fixture(
+        include_str!("ir/pointer-copies.ll"),
+        &[
+            ("@maybe_return", "E0007"),
+            ("@maybe_return_direct", "E0007"),
+            ("@trunc", "W0001"),
+            ("@trunc", "E0007"),
+            ("@other_space", "W0001"),
+            ("@non_integral", "W0001"),
+        ],
+    );
+    check_fixture(
+        include_str!("ir/wide-pointer.ll"),
+        &[("@trunc", "W0001"), ("@trunc", "E0007")],
+    );
+}

@@ -69,10 +69,16 @@ error[E0001]: use of moved pointer `%buf` (root `%buf`)
 
 `borrir-core` parses each function into a control-flow graph, tracks pointer
 provenance through `alloca`, allocators (`noalias ptr` / `@libir_alloc`),
-`getelementptr`, `bitcast`, `phi`, `select`, an `inttoptr` of a `ptrtoint`,
-and `load` through a single-assignment stack slot or through a field of a heap
-object the function allocated, computes backward SSA liveness for Non-Lexical
-Lifetimes, and runs a forward fixed-point dataflow analysis over the CFG.
+`getelementptr`, `bitcast`, `phi`, `select`, and `load` through a single-assignment
+stack slot or a field of a heap object the function allocated. It computes
+backward SSA liveness for Non-Lexical Lifetimes and runs a forward fixed-point
+dataflow analysis over the CFG.
+
+A direct `ptrtoint` followed by `inttoptr` copies the pointer without creating
+a loan when both pointers use the same integral address space and the integer
+is at least as wide as the pointer. The checker reads pointer widths from
+`target datalayout` and defaults to 64 bits. Truncation, arithmetic on the
+integer, and changes of address space still produce W0001.
 
 | Code    | Rule                         | Description                                                            |
 | ------- | ---------------------------- | ---------------------------------------------------------------------- |
