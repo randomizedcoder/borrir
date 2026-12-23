@@ -4074,4 +4074,204 @@ entry:
             assert_eq!(codes(c.ir), c.expected, "{}", c.description);
         }
     }
+
+    #[test]
+    fn flag_guarded_allocation_table() {
+        // `new = on ? malloc(n) : NULL;` and a later `if (on)`: the kernel's ip_ra_control().
+        struct Case {
+            description: &'static str,
+            ir: &'static str,
+            expected: &'static [&'static str],
+        }
+        let cases = [
+            Case {
+                description: "allocation under a flag owns nothing where the flag is later zero",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @f(i8 %on, i1 %found) {
+entry:
+  %c = icmp ne i8 %on, 0
+  br i1 %c, label %alloc, label %join
+alloc:
+  %p = call noalias ptr @malloc(i64 8)
+  br label %join
+join:
+  br i1 %found, label %match, label %out
+match:
+  %c2 = icmp ne i8 %on, 0
+  br i1 %c2, label %drop, label %del
+drop:
+  call void @free(ptr %p)
+  ret i32 1
+del:
+  ret i32 0
+out:
+  call void @free(ptr %p)
+  ret i32 2
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "the flag reaches the second test through a widening and an eq test",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @f(i8 %on) {
+entry:
+  %w = zext i8 %on to i32
+  %c = icmp ne i32 %w, 0
+  br i1 %c, label %alloc, label %join
+alloc:
+  %p = call noalias ptr @malloc(i64 8)
+  br label %join
+join:
+  %z = icmp eq i8 %on, 0
+  br i1 %z, label %none, label %drop
+drop:
+  call void @free(ptr %p)
+  ret i32 1
+none:
+  ret i32 0
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "allocation under a flag that is not freed where the flag is set leaks",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define i32 @f(i8 %on) {
+entry:
+  %c = icmp ne i8 %on, 0
+  br i1 %c, label %alloc, label %join
+alloc:
+  %p = call noalias ptr @malloc(i64 8)
+  br label %join
+join:
+  %c2 = icmp ne i8 %on, 0
+  br i1 %c2, label %set, label %clear
+set:
+  ret i32 1
+clear:
+  ret i32 0
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "a test of another parameter decides nothing",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @f(i8 %on, i8 %other) {
+entry:
+  %c = icmp ne i8 %on, 0
+  br i1 %c, label %alloc, label %join
+alloc:
+  %p = call noalias ptr @malloc(i64 8)
+  br label %join
+join:
+  %c2 = icmp ne i8 %other, 0
+  br i1 %c2, label %drop, label %none
+drop:
+  call void @free(ptr %p)
+  ret i32 1
+none:
+  ret i32 0
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "a flag loaded from memory can change between the tests",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @f(ptr %flag) {
+entry:
+  %a = load i8, ptr %flag
+  %c = icmp ne i8 %a, 0
+  br i1 %c, label %alloc, label %join
+alloc:
+  %p = call noalias ptr @malloc(i64 8)
+  br label %join
+join:
+  %b = load i8, ptr %flag
+  %c2 = icmp ne i8 %b, 0
+  br i1 %c2, label %drop, label %none
+drop:
+  call void @free(ptr %p)
+  ret i32 1
+none:
+  ret i32 0
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "allocation not dominated by the flag test is not guarded",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @f(i8 %on, i1 %k) {
+entry:
+  %c = icmp ne i8 %on, 0
+  br i1 %c, label %set, label %clear
+set:
+  br label %alloc
+clear:
+  br i1 %k, label %alloc, label %join
+alloc:
+  %p = call noalias ptr @malloc(i64 8)
+  br label %join
+join:
+  %c2 = icmp ne i8 %on, 0
+  br i1 %c2, label %drop, label %none
+drop:
+  call void @free(ptr %p)
+  ret i32 1
+none:
+  ret i32 0
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "a comparison with a constant other than zero is not a flag test",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @f(i8 %on) {
+entry:
+  %c = icmp ne i8 %on, 0
+  br i1 %c, label %alloc, label %join
+alloc:
+  %p = call noalias ptr @malloc(i64 8)
+  br label %join
+join:
+  %c2 = icmp ne i8 %on, 2
+  br i1 %c2, label %drop, label %none
+drop:
+  call void @free(ptr %p)
+  ret i32 1
+none:
+  ret i32 0
+}
+"#,
+                expected: &["E0007"],
+            },
+        ];
+        for c in &cases {
+            assert_eq!(codes(c.ir), c.expected, "{}", c.description);
+        }
+    }
 }

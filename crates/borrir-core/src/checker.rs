@@ -656,6 +656,8 @@ struct Analysis<'a> {
     null_tests: HashMap<String, (Vec<String>, bool)>,
     /// Realloc results, each with the root the realloc replaces; see `build`.
     realloc_links: HashMap<String, String>,
+    /// Heap roots allocated only under a test of an integer parameter; see `FlagGuards`.
+    flag_guards: FlagGuards,
     /// Registers loaded from a heap field that a callee may have changed, each with the
     /// register this function stored there; see `build`.
     maybe_replaced: HashMap<String, String>,
@@ -1079,6 +1081,7 @@ impl<'a> Analysis<'a> {
         // replace, so the NULL edge of a failed realloc gives the old one back.
         // A NULL test of a pointer loaded from a followed slot tests the register
         // that slot holds, which is how clang -O0 spells `if (!p)`.
+        let flag_guards = FlagGuards::build(func, &roots, &succs, &preds);
         let mut null_tests: HashMap<String, (Vec<String>, bool)> = HashMap::new();
         let mut realloc_links: HashMap<String, String> = HashMap::new();
         for blk in &func.blocks {
@@ -1164,8 +1167,11 @@ impl<'a> Analysis<'a> {
                     let mut edge_state = refine_null_edge(
                         &func.blocks[bi],
                         &func.blocks[si].label,
-                        &null_tests,
-                        &realloc_links,
+                        &EdgeFacts {
+                            null_tests: &null_tests,
+                            realloc_links: &realloc_links,
+                            flag_guards: &flag_guards,
+                        },
                         &transfer,
                         &in_state,
                         &state,
@@ -1200,6 +1206,7 @@ impl<'a> Analysis<'a> {
             use_spans,
             null_tests,
             realloc_links,
+            flag_guards,
             maybe_replaced,
             preds,
             live_after,
@@ -1681,8 +1688,11 @@ impl<'a> Analysis<'a> {
             let edge = refine_null_edge(
                 pred,
                 &blk.label,
-                &self.null_tests,
-                &self.realloc_links,
+                &EdgeFacts {
+                    null_tests: &self.null_tests,
+                    realloc_links: &self.realloc_links,
+                    flag_guards: &self.flag_guards,
+                },
                 transfer,
                 pred_in,
                 out,
@@ -2990,6 +3000,170 @@ impl<'a, 'c> HeapFields<'a, 'c> {
     }
 }
 
+/// Heap roots whose allocating call runs only when an integer parameter is non-zero, or
+/// only when it is zero.
+///
+/// `new = on ? malloc(n) : NULL; ... if (on) { free(new); return; } ... return;` tests the
+/// flag twice. On the path where the second test finds `on` zero, nothing was allocated,
+/// but a path-insensitive merge still carries the allocation of the first test. A
+/// parameter is one SSA value for the whole call, so a root allocated only under one
+/// outcome of the flag owns nothing on an edge that takes the other.
+#[derive(Debug, Default)]
+struct FlagGuards {
+    /// Condition register -> the parameter it tests, and whether the register is true
+    /// when the parameter is non-zero.
+    truth: HashMap<String, (String, bool)>,
+    /// Parameter -> roots allocated only when it is non-zero (`true`) or zero (`false`).
+    guarded: HashMap<String, Vec<(String, bool)>>,
+}
+
+impl FlagGuards {
+    fn build(
+        func: &Function,
+        roots: &BTreeMap<String, RootInfo>,
+        succs: &[Vec<usize>],
+        preds: &[Vec<usize>],
+    ) -> Self {
+        // Registers that are zero exactly when an integer parameter is zero: the parameter,
+        // a widening of one, or a comparison of one with zero.
+        let mut truth: HashMap<String, (String, bool)> = func
+            .params
+            .iter()
+            .filter(|p| !p.is_ptr)
+            .map(|p| (p.name.clone(), (p.name.clone(), true)))
+            .collect();
+        if truth.is_empty() {
+            return Self::default();
+        }
+        loop {
+            let mut changed = false;
+            for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+                let Some(res) = &inst.result else { continue };
+                if truth.contains_key(res) {
+                    continue;
+                }
+                if let Some((src, same)) = zero_test_source(inst)
+                    && let Some((param, pol)) = truth.get(src).cloned()
+                {
+                    truth.insert(res.clone(), (param, pol == same));
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // A root is guarded when its block is dominated by one side of a branch on such a
+        // register, and that side is entered from the branch alone.
+        let alloc_block: HashMap<&str, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(bi, b)| b.instructions.iter().map(move |i| (bi, i)))
+            .filter_map(|(bi, i)| {
+                let r = i.result.as_deref()?;
+                is_heap_root(roots, r).then_some((r, bi))
+            })
+            .collect();
+        let mut guarded: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+        if alloc_block.is_empty() {
+            return Self { truth, guarded };
+        }
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            let Some(InstKind::Br {
+                cond: Some(cond), ..
+            }) = blk.instructions.last().map(|i| &i.kind)
+            else {
+                continue;
+            };
+            let Some((param, pol)) = truth.get(cond) else {
+                continue;
+            };
+            if succs[bi].len() != 2 || succs[bi][0] == succs[bi][1] {
+                continue;
+            }
+            for (side, taken) in [(succs[bi][0], true), (succs[bi][1], false)] {
+                if preds[side].as_slice() != [bi] || side == 0 {
+                    continue;
+                }
+                let outside = blocks_reachable_avoiding(0, side, succs);
+                for (root, ab) in &alloc_block {
+                    if !outside.contains(ab) {
+                        guarded
+                            .entry(param.clone())
+                            .or_default()
+                            .push((root.to_string(), *pol == taken));
+                    }
+                }
+            }
+        }
+        for list in guarded.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        Self { truth, guarded }
+    }
+
+    /// Roots whose allocating call cannot have run when the branch on `cond` goes to its
+    /// first target (`taken`) or to its second.
+    fn never_allocated<'a>(&'a self, cond: &str, taken: bool) -> impl Iterator<Item = &'a str> {
+        self.truth
+            .get(cond)
+            .and_then(|(param, pol)| Some((self.guarded.get(param)?, *pol == taken)))
+            .into_iter()
+            .flat_map(|(list, nonzero)| {
+                list.iter()
+                    .filter(move |(_, needs)| *needs != nonzero)
+                    .map(|(root, _)| root.as_str())
+            })
+    }
+}
+
+/// The register `inst` tests for zero, and whether the result is non-zero exactly when that
+/// register is: `zext`/`sext`, a `trunc nuw`, `icmp ne %x, 0` (same) or `icmp eq %x, 0` and
+/// `xor i1 %x, true` (opposite).
+fn zero_test_source(inst: &Instruction) -> Option<(&str, bool)> {
+    let InstKind::Other { opcode, operands } = &inst.kind else {
+        return None;
+    };
+    let [src] = operands.as_slice() else {
+        return None;
+    };
+    let text = inst.span.text.as_str();
+    let rhs = text.split_once(" = ").map(|(_, r)| r).unwrap_or(text);
+    let rhs = rhs.split(", !").next().unwrap_or(rhs).trim();
+    match opcode.as_str() {
+        "zext" | "sext" => Some((src, true)),
+        "trunc" if rhs.starts_with("trunc nuw ") => Some((src, true)),
+        "icmp" if rhs.ends_with(", 0") || rhs.ends_with(", false") => {
+            if rhs.starts_with("icmp ne ") {
+                Some((src, true))
+            } else if rhs.starts_with("icmp eq ") {
+                Some((src, false))
+            } else {
+                None
+            }
+        }
+        "xor" if rhs.starts_with("xor i1 ") && rhs.ends_with(", true") => Some((src, false)),
+        _ => None,
+    }
+}
+
+/// Indices of the blocks reachable from `start` without passing through `avoid`.
+fn blocks_reachable_avoiding(start: usize, avoid: usize, succs: &[Vec<usize>]) -> HashSet<usize> {
+    let mut seen = HashSet::from([start]);
+    let mut work = vec![start];
+    while let Some(bi) = work.pop() {
+        for &si in &succs[bi] {
+            if si != avoid && seen.insert(si) {
+                work.push(si);
+            }
+        }
+    }
+    seen
+}
+
 /// Spelling of the null pointer constant as an instruction operand.
 const NULL_OPERAND: &str = "null";
 
@@ -3085,15 +3259,22 @@ fn blocks_reachable_from(start: usize, succs: &[Vec<usize>]) -> HashSet<usize> {
     seen
 }
 
+/// What the function's branches tell about its heap roots; see `refine_null_edge`.
+struct EdgeFacts<'a> {
+    null_tests: &'a HashMap<String, (Vec<String>, bool)>,
+    realloc_links: &'a HashMap<String, String>,
+    flag_guards: &'a FlagGuards,
+}
+
 /// State carried along the CFG edge `blk -> target`, where `blk` starts in
 /// `in_state` and ends in `state`. On the NULL edge of a `br` on a NULL test,
 /// the tested roots are `Null`; if the one tested root is a realloc result, the pointer
-/// the realloc would have replaced is what that pointer was before the call.
+/// the realloc would have replaced is what that pointer was before the call. On an edge
+/// that a flag parameter rules out for a root (`FlagGuards`), that root is `Null` too.
 fn refine_null_edge(
     blk: &BasicBlock,
     target: &str,
-    null_tests: &HashMap<String, (Vec<String>, bool)>,
-    realloc_links: &HashMap<String, String>,
+    facts: &EdgeFacts,
     transfer: &Transfer,
     in_state: &BTreeMap<String, OwnState>,
     state: &BTreeMap<String, OwnState>,
@@ -3105,21 +3286,29 @@ fn refine_null_edge(
     else {
         return state.clone();
     };
-    let Some((tested, null_when_true)) = null_tests.get(cond.as_str()) else {
-        return state.clone();
-    };
     if targets.len() != 2 || targets[0] == targets[1] {
         return state.clone();
     }
+    let mut out = state.clone();
+    for root in facts
+        .flag_guards
+        .never_allocated(cond, target == targets[0])
+    {
+        if out.contains_key(root) {
+            out.insert(root.to_string(), OwnState::Null);
+        }
+    }
+    let Some((tested, null_when_true)) = facts.null_tests.get(cond.as_str()) else {
+        return out;
+    };
     let null_target = if *null_when_true {
         &targets[0]
     } else {
         &targets[1]
     };
     if null_target != target {
-        return state.clone();
+        return out;
     }
-    let mut out = state.clone();
     for root in tested {
         if out.contains_key(root) {
             out.insert(root.clone(), OwnState::Null);
@@ -3133,7 +3322,7 @@ fn refine_null_edge(
     // A failed realloc leaves its argument untouched, so the old pointer is again owned,
     // held by an object, or handed off, as before the call. A realloc in an earlier block
     // than the test is not replayed: the old pointer then counts as owned.
-    if let Some(old) = realloc_links.get(root)
+    if let Some(old) = facts.realloc_links.get(root)
         && out.contains_key(old)
     {
         let before = transfer
