@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ast::{
-    BasicBlock, CallArg, Function, FunctionDecl, InstKind, Instruction, Module, PtrAttrs, Span,
+    BasicBlock, CallArg, Function, FunctionDecl, InstKind, Instruction, Module, Param, PtrAttrs,
+    Span,
 };
 use crate::diag::{
     BlockNode, CfgEdge, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary,
@@ -3012,10 +3013,11 @@ impl<'a, 'c> HeapFields<'a, 'c> {
 /// outcome of the flag owns nothing on an edge that takes the other.
 #[derive(Debug, Default)]
 struct FlagGuards {
-    /// Condition register -> the parameter it tests, and whether the register is true
-    /// when the parameter is non-zero.
+    /// Condition register -> the flag it tests, and whether the register is true when the
+    /// flag is non-zero. A flag is an integer parameter, or a comparison of one with a
+    /// constant.
     truth: HashMap<String, (String, bool)>,
-    /// Parameter -> roots allocated only when it is non-zero (`true`) or zero (`false`).
+    /// Flag -> roots allocated only when it is non-zero (`true`) or zero (`false`).
     guarded: HashMap<String, Vec<(String, bool)>>,
 }
 
@@ -3027,7 +3029,8 @@ impl FlagGuards {
         preds: &[Vec<usize>],
     ) -> Self {
         // Registers that are zero exactly when an integer parameter is zero: the parameter,
-        // a widening of one, or a comparison of one with zero.
+        // a widening of one, or a comparison of one with zero. Any other comparison of a
+        // parameter with a constant (`sel >= 0`) is a flag of its own, named by its text.
         let mut truth: HashMap<String, (String, bool)> = func
             .params
             .iter()
@@ -3048,6 +3051,9 @@ impl FlagGuards {
                     && let Some((param, pol)) = truth.get(src).cloned()
                 {
                     truth.insert(res.clone(), (param, pol == same));
+                    changed = true;
+                } else if let Some(test) = constant_test_of_param(inst, &func.params) {
+                    truth.insert(res.clone(), (test, true));
                     changed = true;
                 }
             }
@@ -3150,6 +3156,35 @@ fn zero_test_source(inst: &Instruction) -> Option<(&str, bool)> {
         "xor" if rhs.starts_with("xor i1 ") && rhs.ends_with(", true") => Some((src, false)),
         _ => None,
     }
+}
+
+/// Names the test when `inst` compares an integer parameter with a constant: `icmp sge i32
+/// %sel, 0` is `%sel: icmp sge i32 _, 0`. Two such comparisons with the same name have the
+/// same result, since a parameter is one value for the whole call.
+fn constant_test_of_param(inst: &Instruction, params: &[Param]) -> Option<String> {
+    let InstKind::Other { opcode, operands } = &inst.kind else {
+        return None;
+    };
+    let [src] = operands.as_slice() else {
+        return None;
+    };
+    if opcode != "icmp" || !params.iter().any(|p| !p.is_ptr && p.name == *src) {
+        return None;
+    }
+    let text = inst.span.text.as_str();
+    let rhs = text.split_once(" = ").map(|(_, r)| r).unwrap_or(text);
+    let rhs = rhs.split(", !").next().unwrap_or(rhs).trim();
+    let shape: Vec<&str> = rhs
+        .split_whitespace()
+        .map(|tok| {
+            if tok.trim_end_matches(',') == src {
+                if tok.ends_with(',') { "_," } else { "_" }
+            } else {
+                tok
+            }
+        })
+        .collect();
+    Some(format!("{src}: {}", shape.join(" ")))
 }
 
 /// Indices of the blocks reachable from `start` without passing through `avoid`.

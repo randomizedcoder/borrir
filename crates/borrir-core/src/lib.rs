@@ -4155,6 +4155,81 @@ none:
                 expected: &[],
             },
             Case {
+                description: "the same comparison of a parameter with a constant is one flag",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @f(i32 %sel) {
+entry:
+  %c = icmp sge i32 %sel, 0
+  br i1 %c, label %alloc, label %join
+alloc:
+  %p = call noalias ptr @malloc(i64 8)
+  br label %join
+join:
+  %c2 = icmp sge i32 %sel, 0
+  br i1 %c2, label %drop, label %none
+drop:
+  call void @free(ptr %p)
+  ret i32 1
+none:
+  ret i32 0
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "comparisons of a parameter with different constants are two flags",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @f(i32 %sel) {
+entry:
+  %c = icmp sge i32 %sel, 0
+  br i1 %c, label %alloc, label %join
+alloc:
+  %p = call noalias ptr @malloc(i64 8)
+  br label %join
+join:
+  %c2 = icmp sge i32 %sel, 1
+  br i1 %c2, label %drop, label %none
+drop:
+  call void @free(ptr %p)
+  ret i32 1
+none:
+  ret i32 0
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "a comparison of two parameters is not a flag",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define i32 @f(i32 %a, i32 %b) {
+entry:
+  %c = icmp sge i32 %a, %b
+  br i1 %c, label %alloc, label %join
+alloc:
+  %p = call noalias ptr @malloc(i64 8)
+  br label %join
+join:
+  %c2 = icmp sge i32 %b, %a
+  br i1 %c2, label %drop, label %none
+drop:
+  call void @free(ptr %p)
+  ret i32 1
+none:
+  ret i32 0
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
                 description: "allocation under a flag that is not freed where the flag is set leaks",
                 ir: r#"
 declare noalias ptr @malloc(i64)
