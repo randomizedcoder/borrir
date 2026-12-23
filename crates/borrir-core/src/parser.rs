@@ -482,6 +482,7 @@ fn parse_instruction(
     } else if rhs.starts_with("inttoptr ") {
         InstKind::IntToPtr {
             src: extract_cast_src(rhs),
+            copy_of: None,
         }
     } else if rhs.starts_with("ptrtoint ") {
         InstKind::PtrToInt {

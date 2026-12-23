@@ -388,13 +388,14 @@ impl<'a> CallSite<'a> {
     }
 }
 
-/// Rewrites `inttoptr (ptrtoint %p)` into a pointer cast of `%p`.
+/// Marks each `inttoptr (ptrtoint %p)` as a copy of `%p`.
 ///
 /// C code that casts a pointer to `uintptr_t` and back (the kernel's `rcu_assign_pointer()`)
-/// still holds the same pointer, so the result keeps the provenance of `%p`. An `inttoptr`
-/// of any other integer is left alone and still reports W0001, as is a round trip through an
-/// integer narrower than a pointer, which truncates.
-fn fold_int_round_trips(func: &Function) -> Cow<'_, Function> {
+/// still holds the same pointer, so the result keeps the provenance of `%p`. Like a `phi`, it
+/// is a second name for the pointer and not a borrow of it. An `inttoptr` of any other
+/// integer is left alone and still reports W0001, as is a round trip through an integer
+/// narrower than a pointer, which truncates.
+fn mark_int_round_trips(func: &Function) -> Cow<'_, Function> {
     let sources: HashMap<&str, &str> = func
         .blocks
         .iter()
@@ -410,29 +411,27 @@ fn fold_int_round_trips(func: &Function) -> Cow<'_, Function> {
             _ => None,
         })
         .collect();
-    let folds = |i: &Instruction| match &i.kind {
-        InstKind::IntToPtr { src } => sources.get(src.as_str()).map(|p| p.to_string()),
+    let copied = |i: &Instruction| match &i.kind {
+        InstKind::IntToPtr { src, .. } => sources.get(src.as_str()).map(|p| p.to_string()),
         _ => None,
     };
     if !func
         .blocks
         .iter()
         .flat_map(|b| &b.instructions)
-        .any(|i| folds(i).is_some())
+        .any(|i| copied(i).is_some())
     {
         return Cow::Borrowed(func);
     }
-    let mut folded = func.clone();
-    for inst in folded.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
-        if let Some(src) = folds(inst) {
-            inst.kind = InstKind::BitCast {
-                src,
-                src_is_ptr: true,
-                dst_is_ptr: true,
-            };
+    let mut marked = func.clone();
+    for inst in marked.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+        if let Some(p) = copied(inst)
+            && let InstKind::IntToPtr { copy_of, .. } = &mut inst.kind
+        {
+            *copy_of = Some(p);
         }
     }
-    Cow::Owned(folded)
+    Cow::Owned(marked)
 }
 
 pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> CheckResult {
@@ -453,7 +452,7 @@ pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> 
             .iter()
             .map(|b| b.instructions.len())
             .sum::<usize>();
-        let func = &fold_int_round_trips(func);
+        let func = &mark_int_round_trips(func);
         let (f_diags, f_graph) = Analysis::run(func, &callees, &globals, opts);
         diagnostics.extend(f_diags);
         graphs.push(f_graph);
@@ -975,6 +974,9 @@ impl<'a> Analysis<'a> {
                         InstKind::BitCast {
                             src, dst_is_ptr, ..
                         } if *dst_is_ptr => prov.get(src).cloned(),
+                        InstKind::IntToPtr {
+                            copy_of: Some(p), ..
+                        } => prov.get(p).cloned(),
                         InstKind::Select {
                             true_val,
                             false_val,
@@ -1263,7 +1265,7 @@ impl<'a> Analysis<'a> {
                 };
 
                 match &inst.kind {
-                    InstKind::IntToPtr { .. } => {
+                    InstKind::IntToPtr { copy_of: None, .. } => {
                         let sev = if opts.deny_warnings {
                             Severity::Error
                         } else {

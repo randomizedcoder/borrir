@@ -129,6 +129,9 @@ pub enum InstKind {
     },
     IntToPtr {
         src: String,
+        /// The pointer this integer was cast from, when `src` is a full-width `ptrtoint` of
+        /// one: the result is then a copy of that pointer. Filled in by the checker.
+        copy_of: Option<String>,
     },
     PtrToInt {
         src: String,
@@ -212,9 +215,15 @@ impl Instruction {
                     push_reg(&mut out, idx);
                 }
             }
-            InstKind::BitCast { src, .. }
-            | InstKind::IntToPtr { src }
-            | InstKind::PtrToInt { src, .. } => push_reg(&mut out, src),
+            InstKind::BitCast { src, .. } | InstKind::PtrToInt { src, .. } => {
+                push_reg(&mut out, src)
+            }
+            InstKind::IntToPtr { src, copy_of } => {
+                push_reg(&mut out, src);
+                if let Some(p) = copy_of {
+                    push_reg(&mut out, p);
+                }
+            }
             InstKind::Select {
                 cond,
                 true_val,

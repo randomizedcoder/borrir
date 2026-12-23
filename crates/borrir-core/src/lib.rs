@@ -3977,7 +3977,7 @@ entry:
                 expected: &["E0007"],
             },
             Case {
-                description: "free then use through a round trip is reported like any derived pointer",
+                description: "use after free is found through a round trip",
                 ir: r#"
 declare noalias ptr @malloc(i64)
 declare void @free(ptr)
@@ -3992,7 +3992,7 @@ entry:
   ret void
 }
 "#,
-                expected: &["E0006", "E0002"],
+                expected: &["E0002"],
             },
             Case {
                 description: "freeing the round-tripped pointer releases the allocation",
@@ -4006,6 +4006,20 @@ entry:
   %i = ptrtoint ptr %p to i64
   %q = inttoptr i64 %i to ptr
   call void @free(ptr %q)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a round trip stored into the object itself is a copy, not a borrow",
+                ir: r#"
+define void @f(ptr %s) {
+entry:
+  %next = getelementptr inbounds i8, ptr %s, i64 8
+  %i = ptrtoint ptr %s to i64
+  %q = inttoptr i64 %i to ptr
+  store volatile ptr %q, ptr %next
   ret void
 }
 "#,
