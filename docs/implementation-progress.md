@@ -76,13 +76,50 @@ xtcp2 `92ee5a2da` recovered if the branch has moved on.
 | -------------------------------- | ----- | ----- | ----- | ----- |
 | net/ipv4, net/ipv6 (borrir-inet) | 227   | 147   | 599   | 13    |
 | NFS                              | 170   | 241   | 1041  | 11    |
-| netlink surface                  | 155   | 131   | 550   | 9     |
+| netlink surface                  | 155   | 131\* | 550   | 9     |
+
+(\*) re-measured on this branch's `roots.nix`: 169 E0007 / 833 W0001 at
+`kernel-leak-shapes` 34b4b7b before K1, 127 E0007 after (see the log).
 
 Queue rows to watch: `rt6_insert_exception()` and `udp_tunnel_nic_register()`
 (the PR 3 not-covered shapes), the `rsi_free()`/`free_svc_cred()` family (K2b),
 and the "only reachable with the value an ERR_PTR" rows (K1).
 
 ## Work log
+
+### 2026-12-22 — K1 scan-measured on the netlink surface
+
+- Ran `borrir-kernel-netlink` with the borrir input overridden to a worktree
+  of `kernel-leak-shapes` (before) and this branch (after): E0007 169 → 127,
+  W0001 833 unchanged, and the report diff is exactly 42 removed rows and
+  nothing else — no new findings, no other code moved. `borrir-iproute2`
+  before/after: byte-identical reports. Both selftests (kernel 10 rows,
+  iproute2 12) pass unchanged, so no fixture row needed adjudicating.
+- Per-file mechanism check (each affected file compiled through the exact
+  harness pipeline — check.py's `keep_flags`, `opt`, `uncallbr`, kernel
+  rules — and run under two variant builds, band-only and lift-only): all 42
+  removed rows are the **zero-test lift**, not the band. The shape, in
+  `gro_cells_destroy()`: one `kmalloc_obj` expands twice under the
+  `mem_alloc_profiling_enabled` conditional, giving six alternative roots
+  merged through three phis into `defer`, and `if (likely(defer))` lowers to
+  `icmp ne` → `xor true` → `xor true` → `zext` → `icmp ne i64 .., 0` — the
+  branch condition is the end of that chain, which nothing recognized before.
+  On its NULL edge nothing was allocated; each root merged Live and reported
+  at the closing `}`. The same shape in `br_multicast_new_group()` and the
+  `act_*` family.
+- The band itself removed 0 marginal rows on this corpus (its `uge -4095`
+  sites exist — 28 of them across the affected files — but those paths'
+  reports were already cleared by the lifted NULL tests). Honest reading: on
+  the netlink surface the lift is the whole win; the band's payoff is the
+  NFS/inet corpora, where the postfilter's `err_guard` corpus came from, and
+  those scans need roots this xtcp2 branch does not carry yet (K1's table
+  tests and `clang-err-band.ll` pin the band meanwhile).
+- The per-finding validation recipe, for the log: build
+  `.#borrir-compile-db-kernel-netlink`, then per file run clang with
+  check.py's `keep_flags` on the DB entry (`-S -emit-llvm -O0 -Xclang
+-disable-O0-optnone -gline-tables-only -w`), `opt` with the harness
+  passes, `ownership.annotate` + `check.uncallbr` with `rules/kernel.json`,
+  then `borrir check --escape-on-call --assume-external-reads`.
 
 ### 2026-12-22 — K1 implemented on `kernel-err-bands`
 
