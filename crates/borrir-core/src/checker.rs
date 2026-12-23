@@ -1,9 +1,11 @@
 //! Affine ownership, borrow checking, and Non-Lexical Lifetimes (NLL) over LLVM IR CFGs.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ast::{
-    BasicBlock, CallArg, Function, FunctionDecl, InstKind, Instruction, Module, PtrAttrs, Span,
+    BasicBlock, CallArg, Function, FunctionDecl, InstKind, Instruction, IntComparison, Module,
+    PointerLayout, PtrAttrs, Span,
 };
 use crate::diag::{
     BlockNode, CfgEdge, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary,
@@ -387,6 +389,59 @@ impl<'a> CallSite<'a> {
     }
 }
 
+/// Marks each `inttoptr (ptrtoint %p)` as a copy of `%p`.
+///
+/// C code that casts a pointer to `uintptr_t` and back (the kernel's `rcu_assign_pointer()`)
+/// still holds the same pointer, so the result keeps the provenance of `%p`. Like a `phi`, it
+/// is a second name for the pointer and not a borrow of it. An `inttoptr` of any other
+/// integer is left alone and still reports W0001, as is a round trip through an integer
+/// narrower than the pointer, a change of address space, or a non-integral pointer.
+fn mark_int_round_trips<'a>(func: &'a Function, layout: &PointerLayout) -> Cow<'a, Function> {
+    let sources: HashMap<_, _> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| match (&i.result, &i.kind) {
+            (
+                Some(r),
+                InstKind::PtrToInt {
+                    src,
+                    bits: Some(bits),
+                    address_space: Some(space),
+                },
+            ) if *bits >= layout.integer_width(*space)? => {
+                Some(((r.as_str(), *space), src.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let copied = |i: &Instruction| match &i.kind {
+        InstKind::IntToPtr {
+            src,
+            address_space: Some(space),
+            ..
+        } => sources.get(&(src.as_str(), *space)).copied(),
+        _ => None,
+    };
+    if !func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .any(|i| copied(i).is_some())
+    {
+        return Cow::Borrowed(func);
+    }
+    let mut marked = func.clone();
+    for inst in marked.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+        if let Some(p) = copied(inst)
+            && let InstKind::IntToPtr { copy_of, .. } = &mut inst.kind
+        {
+            *copy_of = Some(p.to_string());
+        }
+    }
+    Cow::Owned(marked)
+}
+
 pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> CheckResult {
     let callees = build_callee_table(module);
     let globals: HashMap<String, bool> = module
@@ -405,6 +460,7 @@ pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> 
             .iter()
             .map(|b| b.instructions.len())
             .sum::<usize>();
+        let func = &mark_int_round_trips(func, &module.pointers);
         let (f_diags, f_graph) = Analysis::run(func, &callees, &globals, opts);
         diagnostics.extend(f_diags);
         graphs.push(f_graph);
@@ -600,13 +656,17 @@ struct Analysis<'a> {
     roots: BTreeMap<String, RootInfo>,
     prov: HashMap<String, Provenance>,
     loans: BTreeMap<String, Loan>,
-    /// GEP / bitcast result -> the pointer it was derived from.
+    /// Exact copies, including lossless integer round trips and followed loads.
+    copies: HashMap<&'a str, &'a str>,
+    /// Exact copies and pointers derived by GEP / bitcast.
     derived_from: HashMap<&'a str, &'a str>,
     use_spans: HashMap<String, Span>,
     /// NULL tests of heap roots, keyed by the condition register; see `build`.
-    null_tests: HashMap<String, (String, bool)>,
+    null_tests: HashMap<String, (Vec<String>, bool)>,
     /// Realloc results, each with the root the realloc replaces; see `build`.
     realloc_links: HashMap<String, String>,
+    /// Heap roots allocated only under a test of an integer parameter; see `FlagGuards`.
+    flag_guards: FlagGuards,
     /// Registers loaded from a heap field that a callee may have changed, each with the
     /// register this function stored there; see `build`.
     maybe_replaced: HashMap<String, String>,
@@ -677,7 +737,7 @@ impl<'a> Analysis<'a> {
         // BTreeMap keeps loan iteration order stable across runs (diagnostics must be deterministic).
         let mut loans_by_reg: BTreeMap<String, Loan> = BTreeMap::new();
         // GEP / bitcast result -> the pointer it was derived from.
-        let derived_from: HashMap<&str, &str> = func
+        let mut derived_from: HashMap<&str, &str> = func
             .blocks
             .iter()
             .flat_map(|b| &b.instructions)
@@ -833,22 +893,25 @@ impl<'a> Analysis<'a> {
             .filter_map(|(slot, val)| Some((slot, val?)))
             .collect();
 
-        // A pointer loaded from a followed slot is an exact copy of the one register that slot
-        // receives. `slot_copies` maps the result of each such load to that register.
-        let mut slot_copies: HashMap<&str, &str> = HashMap::new();
-        for inst in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
-            let (
-                Some(res),
+        // Both lossless round trips and loads from followed slots preserve
+        // the identity of the source register, including its incoming phi edge.
+        let mut copies: HashMap<&str, &str> = HashMap::new();
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let Some(res) = inst.result.as_deref() else {
+                continue;
+            };
+            let source = match &inst.kind {
                 InstKind::Load {
                     ptr,
                     loads_ptr: true,
-                },
-            ) = (&inst.result, &inst.kind)
-            else {
-                continue;
+                } => followed_slots.get(ptr.as_str()).copied(),
+                InstKind::IntToPtr {
+                    copy_of: Some(p), ..
+                } => Some(p.as_str()),
+                _ => None,
             };
-            if let Some(v) = followed_slots.get(ptr.as_str()) {
-                slot_copies.insert(res.as_str(), *v);
+            if let Some(src) = source {
+                copies.insert(res, src);
             }
         }
 
@@ -865,26 +928,28 @@ impl<'a> Analysis<'a> {
             ..opts.clone()
         };
         let clobbered_loads = loop {
-            let known = slot_copies.len();
+            let known = copies.len();
             let found = HeapFields::new(
                 func,
                 &roots,
                 callees,
                 &declared_opts,
-                &slot_copies,
+                &copies,
                 &followed_slots,
             )
             .loads(&succs);
-            slot_copies.extend(found.exact);
-            if slot_copies.len() == known {
+            copies.extend(found.exact);
+            if copies.len() == known {
                 break found.clobbered;
             }
         };
 
+        derived_from.extend(&copies);
+
         // Every register that holds a clobbered load: the load itself, or an exact copy of it.
         let mut maybe_replaced: HashMap<String, String> = HashMap::new();
-        for reg in clobbered_loads.keys().chain(slot_copies.keys()) {
-            if let Some(stored) = clobbered_loads.get(copied_register(&slot_copies, reg)) {
+        for reg in clobbered_loads.keys().chain(copies.keys()) {
+            if let Some(stored) = clobbered_loads.get(copied_register(&copies, reg)) {
                 maybe_replaced.insert(reg.to_string(), stored.to_string());
             }
         }
@@ -905,9 +970,10 @@ impl<'a> Analysis<'a> {
                     let derived = match &inst.kind {
                         InstKind::Load {
                             loads_ptr: true, ..
-                        } => slot_copies
-                            .get(res.as_str())
-                            .and_then(|v| prov.get(*v).cloned()),
+                        }
+                        | InstKind::IntToPtr {
+                            copy_of: Some(_), ..
+                        } => copies.get(res.as_str()).and_then(|v| prov.get(*v).cloned()),
                         InstKind::GetElementPtr { base, indices, .. } => prov.get(base).map(|p| {
                             let mut np = p.clone();
                             if inst.meta.shared || inst.meta.readonly {
@@ -1030,18 +1096,25 @@ impl<'a> Analysis<'a> {
         // replace, so the NULL edge of a failed realloc gives the old one back.
         // A NULL test of a pointer loaded from a followed slot tests the register
         // that slot holds, which is how clang -O0 spells `if (!p)`.
-        let mut null_tests: HashMap<String, (String, bool)> = HashMap::new();
+        let flag_guards = FlagGuards::build(func, &roots, &succs, &preds);
+        let mut null_tests: HashMap<String, (Vec<String>, bool)> = HashMap::new();
         let mut realloc_links: HashMap<String, String> = HashMap::new();
         for blk in &func.blocks {
             for inst in &blk.instructions {
                 let Some(res) = &inst.result else { continue };
                 match &inst.kind {
                     InstKind::PtrNullCmp { ptr, eq } => {
-                        let tested = copied_register(&slot_copies, ptr);
-                        if let Some(root) =
-                            null_tested_root(func, &roots, &block_index, &succs, tested)
-                        {
-                            null_tests.insert(res.clone(), (root, *eq));
+                        let tested = copied_register(&copies, ptr);
+                        if let Some(tested_roots) = null_tested_roots(
+                            func,
+                            &roots,
+                            &block_index,
+                            &succs,
+                            tested,
+                            &blk.label,
+                            &copies,
+                        ) {
+                            null_tests.insert(res.clone(), (tested_roots, *eq));
                         }
                     }
                     InstKind::Call { callee, args, .. } => {
@@ -1088,6 +1161,7 @@ impl<'a> Analysis<'a> {
                 prov: &prov,
                 roots: &roots,
                 maybe_replaced: &maybe_replaced,
+                realloc_links: &realloc_links,
                 callees,
                 opts,
             };
@@ -1098,27 +1172,23 @@ impl<'a> Analysis<'a> {
                 if iter_guard > nblocks * 32 + 64 {
                     break;
                 }
-                let Some(in_state) = in_states[bi].clone() else {
+                let Some(mut state) = in_states[bi].clone() else {
                     continue;
                 };
-                let mut state = in_state.clone();
                 for inst in &func.blocks[bi].instructions {
                     transfer.apply(inst, &mut state);
                 }
                 out_states[bi] = Some(state.clone());
 
-                // The state on an outgoing edge is read from the state the block ends in
-                // and, after a failed realloc, from the state the block starts in. A new
-                // start state can change an edge while the end state stays the same, so
-                // every visit of the block refreshes its successors.
                 for &si in &succs[bi] {
                     let mut edge_state = refine_null_edge(
                         &func.blocks[bi],
                         &func.blocks[si].label,
-                        &null_tests,
-                        &realloc_links,
-                        &transfer,
-                        &in_state,
+                        &EdgeFacts {
+                            null_tests: &null_tests,
+                            realloc_links: &realloc_links,
+                            flag_guards: &flag_guards,
+                        },
                         &state,
                     );
                     enter_phis(
@@ -1147,10 +1217,12 @@ impl<'a> Analysis<'a> {
             roots,
             prov,
             loans: loans_by_reg,
+            copies,
             derived_from,
             use_spans,
             null_tests,
             realloc_links,
+            flag_guards,
             maybe_replaced,
             preds,
             live_after,
@@ -1169,6 +1241,7 @@ impl<'a> Analysis<'a> {
             prov: &self.prov,
             roots: &self.roots,
             maybe_replaced: &self.maybe_replaced,
+            realloc_links: &self.realloc_links,
             callees: self.callees,
             opts,
         };
@@ -1207,7 +1280,7 @@ impl<'a> Analysis<'a> {
                 };
 
                 match &inst.kind {
-                    InstKind::IntToPtr { .. } => {
+                    InstKind::IntToPtr { copy_of: None, .. } => {
                         let sev = if opts.deny_warnings {
                             Severity::Error
                         } else {
@@ -1475,13 +1548,11 @@ impl<'a> Analysis<'a> {
                         // Record move/free events for visualization.
                     }
                     InstKind::Ret { val, is_ptr } => {
-                        // A return block that only merges values (phis, then
-                        // `ret`) is checked once per incoming edge, with that
-                        // predecessor's state and that edge's phi value, so a
-                        // root freed on one path and returned on another is
-                        // neither "returned" nor "maybe freed" on both.
+                        // Check a block that only merges or copies values once per
+                        // incoming edge. A root freed on one path may be returned
+                        // on another.
                         for (view_val, view_state) in
-                            self.return_views(&transfer, bi, ii, val.as_ref(), &state)
+                            self.return_views(bi, ii, val.as_ref(), &state)
                         {
                             let view = Checker {
                                 state: &view_state,
@@ -1605,11 +1676,10 @@ impl<'a> Analysis<'a> {
     }
 
     /// The (returned value, state) pairs to check the `ret` at instruction `ii` of block `bi`
-    /// against: one per incoming edge when only phis precede the `ret` in its block, else the
+    /// against: one per incoming edge when only phis and copies precede the `ret`, else the
     /// merged state as is.
     fn return_views(
         &self,
-        transfer: &Transfer,
         bi: usize,
         ii: usize,
         val: Option<&String>,
@@ -1617,32 +1687,37 @@ impl<'a> Analysis<'a> {
     ) -> Vec<(Option<String>, BTreeMap<String, OwnState>)> {
         let merged = || vec![(val.cloned(), state.clone())];
         let blk = &self.func.blocks[bi];
-        let only_phis = blk.instructions[..ii]
-            .iter()
-            .all(|i| matches!(i.kind, InstKind::Phi { .. }));
-        if !only_phis || self.preds[bi].is_empty() {
+        let transparent = blk.instructions[..ii].iter().all(|i| {
+            matches!(i.kind, InstKind::Phi { .. } | InstKind::PtrToInt { .. })
+                || i.result
+                    .as_deref()
+                    .is_some_and(|r| self.copies.contains_key(r))
+        });
+        if !transparent || self.preds[bi].is_empty() {
             return merged();
         }
         let mut views = Vec::new();
         for &pi in &self.preds[bi] {
-            let (Some(pred_in), Some(out)) = (&self.in_states[pi], &self.out_states[pi]) else {
+            let Some(out) = &self.out_states[pi] else {
                 continue;
             };
             let pred = &self.func.blocks[pi];
             let edge = refine_null_edge(
                 pred,
                 &blk.label,
-                &self.null_tests,
-                &self.realloc_links,
-                transfer,
-                pred_in,
+                &EdgeFacts {
+                    null_tests: &self.null_tests,
+                    realloc_links: &self.realloc_links,
+                    flag_guards: &self.flag_guards,
+                },
                 out,
             );
             let v = val.map(|v| {
+                let source = copied_register(&self.copies, v);
                 blk.instructions[..ii]
                     .iter()
                     .find_map(|i| match (&i.result, &i.kind) {
-                        (Some(r), InstKind::Phi { incoming, .. }) if r == v => incoming
+                        (Some(r), InstKind::Phi { incoming, .. }) if r == source => incoming
                             .iter()
                             .find(|(_, l)| *l == pred.label)
                             .map(|(x, _)| x.clone()),
@@ -1739,30 +1814,17 @@ struct Transfer<'a> {
     prov: &'a HashMap<String, Provenance>,
     roots: &'a BTreeMap<String, RootInfo>,
     maybe_replaced: &'a HashMap<String, String>,
+    realloc_links: &'a HashMap<String, String>,
     callees: &'a HashMap<String, CalleeSummary>,
     opts: &'a CheckOptions,
 }
 
-impl Transfer<'_> {
-    /// The state of the root `old` just before the instruction of `blk` that defines `new`,
-    /// when `blk` starts in `in_state`. `None` when no instruction of `blk` defines `new`.
-    fn state_before(
-        &self,
-        blk: &BasicBlock,
-        new: &str,
-        old: &str,
-        in_state: &BTreeMap<String, OwnState>,
-    ) -> Option<OwnState> {
-        let mut state = in_state.clone();
-        for inst in &blk.instructions {
-            if inst.result.as_deref() == Some(new) {
-                return state.get(old).cloned();
-            }
-            self.apply(inst, &mut state);
-        }
-        None
-    }
+// A failed realloc leaves its argument in the state it had before the call.
+// Snapshot that state on each calling path. Alternatives resizing the same
+// allocation share a key, so their pre-call states join at the merge.
+const BEFORE_REALLOC: &str = "before realloc ";
 
+impl Transfer<'_> {
     /// Advance `state` across `inst`.
     fn apply(&self, inst: &Instruction, state: &mut BTreeMap<String, OwnState>) {
         match &inst.kind {
@@ -1811,6 +1873,11 @@ impl Transfer<'_> {
                 attrs,
                 ..
             } => {
+                if let Some(old) = inst.result.as_ref().and_then(|r| self.realloc_links.get(r))
+                    && let Some(before) = state.get(old).cloned()
+                {
+                    state.insert(format!("{BEFORE_REALLOC}{old}"), before);
+                }
                 let site = CallSite::new(callee, self.callees, *is_asm, attrs, self.opts);
                 for (idx, arg) in args.iter().enumerate() {
                     if !arg.is_ptr {
@@ -2553,16 +2620,13 @@ fn constant_index_path(indices: &[String]) -> Option<String> {
     }
 }
 
-/// The register that `reg` is an exact copy of: `reg` itself, or, when `reg` is loaded from a
-/// followed stack slot, the register that slot holds, looked up again through `slot_copies`
-/// while that register is such a load too.
-fn copied_register<'a>(slot_copies: &HashMap<&'a str, &'a str>, reg: &'a str) -> &'a str {
+/// Follow chains of exact copies to their original SSA register.
+fn copied_register<'a>(copies: &HashMap<&'a str, &'a str>, reg: &'a str) -> &'a str {
     let mut cur = reg;
 
-    // A chain of copies visits each load at most once, so a longer walk is a cycle of slots
-    // that only hold each other's loads. The walk then ends on a load, which decides nothing.
-    for _ in 0..slot_copies.len() {
-        let Some(&source) = slot_copies.get(cur) else {
+    // Bound the walk even for cycles through stack slots.
+    for _ in 0..copies.len() {
+        let Some(&source) = copies.get(cur) else {
             break;
         };
         cur = source;
@@ -2659,7 +2723,7 @@ struct HeapFields<'a, 'c> {
     roots: &'c BTreeMap<String, RootInfo>,
     callees: &'a HashMap<String, CalleeSummary>,
     opts: &'c CheckOptions,
-    /// Loads already known to be an exact copy of a register.
+    /// Exact copies from loads and integer round trips.
     copies: &'c HashMap<&'a str, &'a str>,
     /// The instruction that defines each register.
     defs: HashMap<&'a str, &'a InstKind>,
@@ -2941,66 +3005,258 @@ impl<'a, 'c> HeapFields<'a, 'c> {
     }
 }
 
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+enum Flag {
+    Parameter(String),
+    Comparison(String, IntComparison),
+}
+
+/// Heap roots allocated only on one side of a stable flag test.
+///
+/// `new = on ? malloc(n) : NULL; ... if (on) { free(new); return; } ... return;` tests the
+/// flag twice. On the path where the second test finds `on` zero, nothing was allocated,
+/// but a path-insensitive merge still carries the allocation of the first test. A
+/// parameter is one SSA value for the whole call, so a root allocated only under one
+/// outcome of the flag owns nothing on an edge that takes the other.
+#[derive(Debug, Default)]
+struct FlagGuards {
+    /// Condition register -> the flag it tests, and whether the register is true when the
+    /// flag is non-zero. A flag is an integer parameter, or a comparison of one with a
+    /// constant.
+    truth: HashMap<String, (Flag, bool)>,
+    /// Flag -> roots allocated only when it is non-zero (`true`) or zero (`false`).
+    guarded: HashMap<Flag, Vec<(String, bool)>>,
+}
+
+impl FlagGuards {
+    fn build(
+        func: &Function,
+        roots: &BTreeMap<String, RootInfo>,
+        succs: &[Vec<usize>],
+        preds: &[Vec<usize>],
+    ) -> Self {
+        // Registers that are zero exactly when an integer parameter is zero: the parameter,
+        // a widening of one, or a comparison of one with zero. Any other comparison of a
+        // parameter with a constant (`sel >= 0`) is a flag of its own.
+        let mut truth: HashMap<String, (Flag, bool)> = func
+            .params
+            .iter()
+            .filter(|p| !p.is_ptr)
+            .map(|p| (p.name.clone(), (Flag::Parameter(p.name.clone()), true)))
+            .collect();
+        if truth.is_empty() {
+            return Self::default();
+        }
+        loop {
+            let mut changed = false;
+            for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+                let Some(res) = &inst.result else { continue };
+                if truth.contains_key(res) {
+                    continue;
+                }
+                let flag = match &inst.kind {
+                    InstKind::ZeroTest { src, inverted } => truth
+                        .get(src)
+                        .map(|(flag, pol)| (flag.clone(), pol != inverted)),
+                    InstKind::IntCmp { src, comparison }
+                        if func.params.iter().any(|p| !p.is_ptr && p.name == *src) =>
+                    {
+                        Some((Flag::Comparison(src.clone(), comparison.clone()), true))
+                    }
+                    _ => None,
+                };
+                if let Some(flag) = flag {
+                    truth.insert(res.clone(), flag);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // A root is guarded when its block is dominated by one side of a branch on such a
+        // register, and that side is entered from the branch alone.
+        let alloc_block: HashMap<&str, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(bi, b)| b.instructions.iter().map(move |i| (bi, i)))
+            .filter_map(|(bi, i)| {
+                let r = i.result.as_deref()?;
+                is_heap_root(roots, r).then_some((r, bi))
+            })
+            .collect();
+        let mut guarded: HashMap<Flag, Vec<(String, bool)>> = HashMap::new();
+        if alloc_block.is_empty() {
+            return Self { truth, guarded };
+        }
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            let Some(InstKind::Br {
+                cond: Some(cond), ..
+            }) = blk.instructions.last().map(|i| &i.kind)
+            else {
+                continue;
+            };
+            let Some((flag, pol)) = truth.get(cond) else {
+                continue;
+            };
+            if succs[bi].len() != 2 || succs[bi][0] == succs[bi][1] {
+                continue;
+            }
+            for (side, taken) in [(succs[bi][0], true), (succs[bi][1], false)] {
+                if preds[side].as_slice() != [bi] || side == 0 {
+                    continue;
+                }
+                let outside = blocks_reachable_avoiding(0, side, succs);
+                for (root, ab) in &alloc_block {
+                    if !outside.contains(ab) {
+                        guarded
+                            .entry(flag.clone())
+                            .or_default()
+                            .push((root.to_string(), *pol == taken));
+                    }
+                }
+            }
+        }
+        for list in guarded.values_mut() {
+            list.sort();
+            list.dedup();
+        }
+        Self { truth, guarded }
+    }
+
+    /// Roots whose allocating call cannot have run when the branch on `cond` goes to its
+    /// first target (`taken`) or to its second.
+    fn never_allocated<'a>(&'a self, cond: &str, taken: bool) -> impl Iterator<Item = &'a str> {
+        self.truth
+            .get(cond)
+            .and_then(|(flag, pol)| Some((self.guarded.get(flag)?, *pol == taken)))
+            .into_iter()
+            .flat_map(|(list, nonzero)| {
+                list.iter()
+                    .filter(move |(_, needs)| *needs != nonzero)
+                    .map(|(root, _)| root.as_str())
+            })
+    }
+}
+
+/// Indices of the blocks reachable from `start` without passing through `avoid`.
+fn blocks_reachable_avoiding(start: usize, avoid: usize, succs: &[Vec<usize>]) -> HashSet<usize> {
+    let mut seen = HashSet::from([start]);
+    let mut work = vec![start];
+    while let Some(bi) = work.pop() {
+        for &si in &succs[bi] {
+            if si != avoid && seen.insert(si) {
+                work.push(si);
+            }
+        }
+    }
+    seen
+}
+
 /// Spelling of the null pointer constant as an instruction operand.
 const NULL_OPERAND: &str = "null";
 
-/// The heap root a NULL test of `ptr` decides: `ptr` itself, or the one root
-/// a pointer phi merges with `null` (`p = cond ? malloc(n) : NULL`).
-fn null_tested_root(
+/// The heap roots a NULL test of `ptr` decides: `ptr` itself, or every root that pointer phis
+/// merge into `ptr`, with or without `null` (`p = cond ? malloc(n) : NULL`, or the two calls
+/// of `p = big ? vmalloc(n) : malloc(n)`).
+fn null_tested_roots(
     func: &Function,
     roots: &BTreeMap<String, RootInfo>,
     block_index: &HashMap<String, usize>,
     succs: &[Vec<usize>],
     ptr: &str,
-) -> Option<String> {
+    test_block: &str,
+    copies: &HashMap<&str, &str>,
+) -> Option<Vec<String>> {
     if is_heap_root(roots, ptr) {
-        return Some(ptr.to_string());
+        return Some(vec![ptr.to_string()]);
     }
 
-    // Find the phi that defines `ptr` and the one root its non-null incoming
-    // values name.
-    let incoming = func
+    // Walk the phis that define `ptr` down to the values they merge: each is a heap root or
+    // `null`, and comes in on one edge.
+    let phis: HashMap<_, _> = func
         .blocks
         .iter()
-        .flat_map(|b| &b.instructions)
-        .find_map(|i| match (&i.result, &i.kind) {
-            (Some(r), InstKind::Phi { incoming, .. }) if r == ptr => Some(incoming),
+        .enumerate()
+        .flat_map(|(bi, b)| b.instructions.iter().map(move |i| (bi, i)))
+        .filter_map(|(bi, i)| match (&i.result, &i.kind) {
+            (
+                Some(r),
+                InstKind::Phi {
+                    is_ptr: true,
+                    incoming,
+                },
+            ) => Some((r.as_str(), (bi, incoming))),
             _ => None,
+        })
+        .collect();
+    // The final phi must also have been evaluated since the allocation.
+    let mut forwarded = vec![(phis.get(ptr)?.0, *block_index.get(test_block)?)];
+    let mut leaves: Vec<(&str, &str)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut work = vec![ptr];
+    while let Some(phi) = work.pop() {
+        if !seen.insert(phi) {
+            continue;
+        }
+        for (val, label) in phis.get(phi)?.1 {
+            let val = copied_register(copies, val);
+            if let Some(&(def, _)) = phis.get(val) {
+                forwarded.push((def, *block_index.get(label)?));
+                work.push(val);
+            } else if val == NULL_OPERAND || is_heap_root(roots, val) {
+                leaves.push((val, label));
+            } else {
+                return None;
+            }
+        }
+    }
+    let mut tested: Vec<String> = Vec::new();
+    for (val, _) in &leaves {
+        if *val != NULL_OPERAND && !tested.iter().any(|r| r == val) {
+            tested.push(val.to_string());
+        }
+    }
+    if tested.is_empty() {
+        return None;
+    }
+
+    // A NULL `ptr` says a root owns nothing only when its allocating call cannot have run
+    // before an edge that feeds the phis another value. `m = malloc(n); p = c ? m : NULL;
+    // if (!p) return;` still owns `m` on the `NULL` edge, so those phis decide nothing
+    // about `m`. The same holds for a second root allocated while the first is live.
+    for root in &tested {
+        let alloc_block = func.blocks.iter().position(|b| {
+            b.instructions
+                .iter()
+                .any(|i| i.result.as_deref() == Some(root.as_str()))
         })?;
-    let mut vals = incoming
-        .iter()
-        .map(|(v, _)| v.as_str())
-        .filter(|v| *v != NULL_OPERAND);
-    let root = vals.next()?;
-    if !is_heap_root(roots, root) || !vals.all(|v| v == root) {
-        return None;
+        let after_alloc = blocks_reachable_from(alloc_block, succs);
+        let other_value_after_alloc = leaves.iter().filter(|(v, _)| v != root).any(|(_, label)| {
+            block_index
+                .get(*label)
+                .map(|bi| after_alloc.contains(bi))
+                .unwrap_or(true)
+        });
+        if other_value_after_alloc {
+            return None;
+        }
+        // An intermediate phi may already hold NULL when the allocation runs.
+        // Its leaves only describe this allocation if every subsequent path
+        // to the forwarding edge re-evaluates the phi. Phis in the allocating
+        // block itself are evaluated before the call.
+        for &(def, pred) in &forwarded {
+            if after_alloc.contains(&pred)
+                && blocks_reachable_avoiding(alloc_block, def, succs).contains(&pred)
+            {
+                return None;
+            }
+        }
     }
 
-    // A null phi says the root owns nothing only when the allocating call
-    // cannot have run before an edge that feeds the phi a literal `null`.
-    // `m = malloc(n); p = c ? m : NULL; if (!p) return;` still owns `m` on
-    // the `NULL` edge, so that phi decides nothing about `m`.
-    let alloc_block = func.blocks.iter().position(|b| {
-        b.instructions
-            .iter()
-            .any(|i| i.result.as_deref() == Some(root))
-    })?;
-    let after_alloc = blocks_reachable_from(alloc_block, succs);
-    let null_edge_after_alloc =
-        incoming
-            .iter()
-            .filter(|(v, _)| v == NULL_OPERAND)
-            .any(|(_, label)| {
-                block_index
-                    .get(label)
-                    .map(|bi| after_alloc.contains(bi))
-                    .unwrap_or(true)
-            });
-    if null_edge_after_alloc {
-        return None;
-    }
-
-    Some(root.to_string())
+    Some(tested)
 }
 
 /// Indices of the blocks control can be in once it has entered block `start`:
@@ -3018,17 +3274,19 @@ fn blocks_reachable_from(start: usize, succs: &[Vec<usize>]) -> HashSet<usize> {
     seen
 }
 
-/// State carried along the CFG edge `blk -> target`, where `blk` starts in
-/// `in_state` and ends in `state`. On the NULL edge of a `br` on a NULL test,
-/// the tested root is `Null`; if that root is a realloc result, the pointer
-/// the realloc would have replaced is what that pointer was before the call.
+/// What the function's branches tell about its heap roots; see `refine_null_edge`.
+struct EdgeFacts<'a> {
+    null_tests: &'a HashMap<String, (Vec<String>, bool)>,
+    realloc_links: &'a HashMap<String, String>,
+    flag_guards: &'a FlagGuards,
+}
+
+/// On the NULL edge, clear the tested results and restore the original
+/// allocations of failed realloc calls. A flag can also rule out an allocation.
 fn refine_null_edge(
     blk: &BasicBlock,
     target: &str,
-    null_tests: &HashMap<String, (String, bool)>,
-    realloc_links: &HashMap<String, String>,
-    transfer: &Transfer,
-    in_state: &BTreeMap<String, OwnState>,
+    facts: &EdgeFacts,
     state: &BTreeMap<String, OwnState>,
 ) -> BTreeMap<String, OwnState> {
     let Some(InstKind::Br {
@@ -3038,35 +3296,40 @@ fn refine_null_edge(
     else {
         return state.clone();
     };
-    let Some((root, null_when_true)) = null_tests.get(cond.as_str()) else {
-        return state.clone();
-    };
     if targets.len() != 2 || targets[0] == targets[1] {
         return state.clone();
     }
+    let mut out = state.clone();
+    for root in facts
+        .flag_guards
+        .never_allocated(cond, target == targets[0])
+    {
+        if out.contains_key(root) {
+            out.insert(root.to_string(), OwnState::Null);
+        }
+    }
+    let Some((tested, null_when_true)) = facts.null_tests.get(cond.as_str()) else {
+        return out;
+    };
     let null_target = if *null_when_true {
         &targets[0]
     } else {
         &targets[1]
     };
     if null_target != target {
-        return state.clone();
+        return out;
     }
-    let mut out = state.clone();
-    if out.contains_key(root) {
-        out.insert(root.clone(), OwnState::Null);
+    for root in tested {
+        if out.contains_key(root) {
+            out.insert(root.clone(), OwnState::Null);
+        }
     }
-
-    // A failed realloc leaves its argument untouched, so the old pointer is again owned,
-    // held by an object, or handed off, as before the call. A realloc in an earlier block
-    // than the test is not replayed: the old pointer then counts as owned.
-    if let Some(old) = realloc_links.get(root)
-        && out.contains_key(old)
-    {
-        let before = transfer
-            .state_before(blk, root, old, in_state)
-            .unwrap_or(OwnState::Live);
-        out.insert(old.clone(), before);
+    for old in tested.iter().filter_map(|r| facts.realloc_links.get(r)) {
+        // Restore once. A later test of the same result must not undo a
+        // free or hand-off performed in the failure handler.
+        if let Some(before) = out.remove(&format!("{BEFORE_REALLOC}{old}")) {
+            out.insert(old.clone(), before);
+        }
     }
     out
 }
@@ -3250,8 +3513,10 @@ fn join_state_maps(
     b: &BTreeMap<String, OwnState>,
 ) -> BTreeMap<String, OwnState> {
     let mut out = BTreeMap::new();
+    // On a path that skipped realloc, its argument retains its ordinary
+    // state. Include that path when merging the failure snapshots.
     for (k, va) in a {
-        if let Some(vb) = b.get(k) {
+        if let Some(vb) = b.get(k).or_else(|| b.get(k.strip_prefix(BEFORE_REALLOC)?)) {
             out.insert(k.clone(), OwnState::join(va, vb));
         } else {
             out.insert(k.clone(), va.clone());
@@ -3259,7 +3524,11 @@ fn join_state_maps(
     }
     for (k, vb) in b {
         if !out.contains_key(k) {
-            out.insert(k.clone(), vb.clone());
+            let joined = k
+                .strip_prefix(BEFORE_REALLOC)
+                .and_then(|old| a.get(old))
+                .map_or_else(|| vb.clone(), |va| OwnState::join(va, vb));
+            out.insert(k.clone(), joined);
         }
     }
     out

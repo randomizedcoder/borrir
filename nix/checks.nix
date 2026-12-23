@@ -73,6 +73,33 @@ in
     touch $out
   '';
 
+  # The Rust tests assert exact diagnostics for these modules. LLVM also
+  # verifies the SSA, and disassembly may change line breaks and comments.
+  ownership-ir =
+    pkgs.runCommand "borrir-ownership-ir"
+      {
+        nativeBuildInputs = [
+          borrir
+          pkgs.llvmPackages.llvm
+          pkgs.jq
+        ];
+      }
+      ''
+        diagnostics() {
+          # Fixtures with intentional ownership errors exit with status 1.
+          borrir check "$1" --format json > result.json || test "$?" = 1
+          jq -e '[.diagnostics[] | {function, code, severity, message}]' result.json
+        }
+        for file in ${../crates/borrir-core/tests/ir}/*.ll; do
+          echo "Checking $file"
+          llvm-as "$file" -o fixture.bc
+          diagnostics "$file" > source.json
+          diagnostics fixture.bc > bitcode.json
+          diff -u source.json bitcode.json
+        done
+        touch $out
+      '';
+
   # Drive the real compiled WebAssembly module from Node to verify the browser engine.
   wasm-check = pkgs.runCommand "borrir-wasm-check" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
     node --input-type=module - <<'EOF'

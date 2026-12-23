@@ -1,5 +1,7 @@
 //! Source spans and AST types for parsed textual LLVM IR modules.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 /// A 1-based line and column span within an LLVM IR source file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Span {
@@ -100,6 +102,16 @@ pub struct CallArg {
     pub attrs: PtrAttrs,
 }
 
+/// A scalar integer comparison with one literal operand. Retaining the
+/// operand order distinguishes signed and unsigned inequalities in reverse.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IntComparison {
+    pub predicate: String,
+    pub bits: u32,
+    pub constant: String,
+    pub constant_first: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstKind {
     Alloca {
@@ -129,9 +141,16 @@ pub enum InstKind {
     },
     IntToPtr {
         src: String,
+        address_space: Option<u32>,
+        /// The pointer this integer was cast from, when `src` is a full-width `ptrtoint` of
+        /// one: the result is then a copy of that pointer. Filled in by the checker.
+        copy_of: Option<String>,
     },
     PtrToInt {
         src: String,
+        address_space: Option<u32>,
+        /// Width of the integer result (`i64` is 64); `None` for a vector or unknown type.
+        bits: Option<u32>,
     },
     Select {
         cond: String,
@@ -173,6 +192,15 @@ pub enum InstKind {
         ptr: String,
         eq: bool,
     },
+    /// An operation whose result is nonzero iff src is nonzero (or zero if inverted).
+    ZeroTest {
+        src: String,
+        inverted: bool,
+    },
+    IntCmp {
+        src: String,
+        comparison: IntComparison,
+    },
     Other {
         opcode: String,
         operands: Vec<String>,
@@ -210,9 +238,15 @@ impl Instruction {
                     push_reg(&mut out, idx);
                 }
             }
-            InstKind::BitCast { src, .. }
-            | InstKind::IntToPtr { src }
-            | InstKind::PtrToInt { src } => push_reg(&mut out, src),
+            InstKind::BitCast { src, .. } | InstKind::PtrToInt { src, .. } => {
+                push_reg(&mut out, src)
+            }
+            InstKind::IntToPtr { src, copy_of, .. } => {
+                push_reg(&mut out, src);
+                if let Some(p) = copy_of {
+                    push_reg(&mut out, p);
+                }
+            }
             InstKind::Select {
                 cond,
                 true_val,
@@ -246,6 +280,9 @@ impl Instruction {
             }
             InstKind::Switch { val, .. } => push_reg(&mut out, val),
             InstKind::PtrNullCmp { ptr, .. } => push_reg(&mut out, ptr),
+            InstKind::IntCmp { src, .. } | InstKind::ZeroTest { src, .. } => {
+                push_reg(&mut out, src)
+            }
             InstKind::Other { operands, .. } => {
                 for op in operands {
                     push_reg(&mut out, op);
@@ -319,8 +356,32 @@ pub struct Function {
     pub span: Span,
 }
 
+/// Pointer representations specified by the module's target data layout.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PointerLayout {
+    pub widths: BTreeMap<u32, u32>,
+    pub non_integral: BTreeSet<u32>,
+}
+
+impl PointerLayout {
+    /// Unspecified address spaces inherit the default pointer representation.
+    pub fn integer_width(&self, space: u32) -> Option<u32> {
+        if self.non_integral.contains(&space) {
+            return None;
+        }
+        Some(
+            self.widths
+                .get(&space)
+                .or_else(|| self.widths.get(&0))
+                .copied()
+                .unwrap_or(64),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Module {
+    pub pointers: PointerLayout,
     pub globals: Vec<Global>,
     pub decls: Vec<FunctionDecl>,
     pub functions: Vec<Function>,

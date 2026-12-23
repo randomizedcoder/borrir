@@ -2,8 +2,8 @@
 //! and `borrIR` ownership attributes/metadata.
 
 use crate::ast::{
-    BasicBlock, CallArg, Function, FunctionDecl, Global, InstKind, Instruction, Module, Param,
-    PtrAttrs, Span,
+    BasicBlock, CallArg, Function, FunctionDecl, Global, InstKind, Instruction, IntComparison,
+    Module, Param, PointerLayout, PtrAttrs, Span,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +23,16 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
         let line_no = i + 1;
         let code = strip_comment(raw).trim();
         if code.is_empty() {
+            i += 1;
+            continue;
+        }
+
+        if let Some(layout) = code
+            .strip_prefix("target")
+            .and_then(|s| s.trim_start().strip_prefix("datalayout"))
+            .and_then(|s| s.trim_start().strip_prefix('='))
+        {
+            module.pointers = parse_pointer_layout(layout.trim().trim_matches('"'));
             i += 1;
             continue;
         }
@@ -482,10 +492,14 @@ fn parse_instruction(
     } else if rhs.starts_with("inttoptr ") {
         InstKind::IntToPtr {
             src: extract_cast_src(rhs),
+            address_space: rhs.split_once(" to ").and_then(|(_, ty)| pointer_space(ty)),
+            copy_of: None,
         }
     } else if rhs.starts_with("ptrtoint ") {
         InstKind::PtrToInt {
             src: extract_cast_src(rhs),
+            address_space: rhs.strip_prefix("ptrtoint ").and_then(pointer_space),
+            bits: extract_cast_int_bits(rhs),
         }
     } else if rhs.starts_with("select ") {
         parse_select(rhs)
@@ -501,7 +515,7 @@ fn parse_instruction(
         parse_switch(rhs)
     } else if rhs == "unreachable" {
         InstKind::Unreachable
-    } else if let Some(k) = parse_ptr_null_cmp(rhs) {
+    } else if let Some(k) = parse_ptr_null_cmp(rhs).or_else(|| parse_integer_test(rhs)) {
         k
     } else {
         let opcode = rhs.split_whitespace().next().unwrap_or("");
@@ -784,6 +798,56 @@ fn parse_cast(rhs: &str) -> InstKind {
 fn extract_cast_src(rhs: &str) -> String {
     let (left, _) = rhs.split_once(" to ").unwrap_or((rhs, ""));
     left.split_whitespace().last().unwrap_or("").to_string()
+}
+
+fn parse_pointer_layout(layout: &str) -> PointerLayout {
+    let mut pointers = PointerLayout::default();
+    for spec in layout.split('-') {
+        if let Some(spaces) = spec.strip_prefix("ni:") {
+            pointers
+                .non_integral
+                .extend(spaces.split(':').filter_map(|s| s.parse::<u32>().ok()));
+        } else if let Some((space, sizes)) = spec.strip_prefix('p').and_then(|s| s.split_once(':'))
+        {
+            // Unstable pointers and pointers with external state cannot be
+            // reconstructed from the integer representation alone.
+            let number = space.trim_start_matches(['u', 'e']);
+            let Ok(id) = (if number.is_empty() { "0" } else { number }).parse::<u32>() else {
+                continue;
+            };
+            if number != space {
+                pointers.non_integral.insert(id);
+            }
+            if let Some(bits) = sizes.split(':').next().and_then(|s| s.parse().ok()) {
+                pointers.widths.insert(id, bits);
+            }
+        }
+    }
+    pointers
+}
+
+/// Read the address space of a scalar pointer, excluding vectors and unknown types.
+fn pointer_space(ty: &str) -> Option<u32> {
+    let mut words = ty.split_whitespace();
+    match words.next()? {
+        "ptr" => match words.next() {
+            Some(word) if word.starts_with("addrspace") => word
+                .strip_prefix("addrspace(")?
+                .strip_suffix(')')?
+                .parse()
+                .ok(),
+            _ => Some(0),
+        },
+        word if word.ends_with('*') => Some(0),
+        _ => None,
+    }
+}
+
+/// Width of the integer a cast produces (`ptrtoint ptr %p to i64` is 64).
+fn extract_cast_int_bits(rhs: &str) -> Option<u32> {
+    let (_, right) = rhs.split_once(" to ")?;
+    let ty = right.split([' ', ',']).next()?;
+    ty.strip_prefix('i')?.parse().ok()
 }
 
 fn parse_select(rhs: &str) -> InstKind {
@@ -1107,6 +1171,79 @@ fn parse_ptr_null_cmp(rhs: &str) -> Option<InstKind> {
         ptr: ptr.to_string(),
         eq,
     })
+}
+
+/// Parse flag operations from the complete statement, after removing comments
+/// and metadata. The diagnostic span may contain only the first source line.
+fn parse_integer_test(rhs: &str) -> Option<InstKind> {
+    let (op, rest) = rhs.split_once(char::is_whitespace)?;
+    let zero_test = |src: &str, inverted| {
+        src.starts_with('%').then(|| InstKind::ZeroTest {
+            src: src.to_string(),
+            inverted,
+        })
+    };
+    match op {
+        "zext" | "sext" | "trunc" => {
+            let (input, _) = rest.split_once(" to ")?;
+            let mut words = input.split_whitespace();
+            let mut ty = words.next()?;
+            let mut nuw = false;
+            while matches!(ty, "nuw" | "nsw" | "nneg") {
+                nuw |= ty == "nuw";
+                ty = words.next()?;
+            }
+            if (op == "trunc" && !nuw) || !ty.starts_with('i') {
+                return None;
+            }
+            zero_test(words.next()?, false)
+        }
+        "xor" | "icmp" => {
+            let (left, right) = rest.split_once(',')?;
+            let mut words = left.split_whitespace();
+            let predicate = if op == "icmp" { words.next()? } else { "xor" };
+            let bits = words.next()?.strip_prefix('i')?.parse::<u32>().ok()?;
+            let lhs = words.next()?;
+            if words.next().is_some() {
+                return None;
+            }
+            let (src, literal, constant_first) = match (lhs, right.trim()) {
+                (a, b) if a.starts_with('%') => (a, b, false),
+                (a, b) if b.starts_with('%') => (b, a, true),
+                _ => return None,
+            };
+            let constant = match literal {
+                "true" if bits == 1 => "1",
+                "false" if bits == 1 => "0",
+                n => {
+                    let digits = n.strip_prefix('-').unwrap_or(n);
+                    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    n
+                }
+            };
+            if op == "xor" {
+                if bits != 1 || constant != "1" {
+                    return None;
+                }
+                return zero_test(src, true);
+            }
+            if constant == "0" && matches!(predicate, "eq" | "ne") {
+                return zero_test(src, predicate == "eq");
+            }
+            Some(InstKind::IntCmp {
+                src: src.to_string(),
+                comparison: IntComparison {
+                    predicate: predicate.to_string(),
+                    bits,
+                    constant: constant.to_string(),
+                    constant_first,
+                },
+            })
+        }
+        _ => None,
+    }
 }
 
 fn parse_br(rhs: &str) -> InstKind {

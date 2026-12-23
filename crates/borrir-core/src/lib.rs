@@ -1345,7 +1345,7 @@ out:
                 expected: &["E0007"],
             },
             Case {
-                description: "phi of two allocations is not refined",
+                description: "NULL test of a phi of two allocations decides both",
                 ir: r#"
 declare noalias ptr @malloc(i64)
 declare void @free(ptr)
@@ -1370,7 +1370,146 @@ out:
   ret void
 }
 "#,
+                expected: &[],
+            },
+            Case {
+                description: "phi of two allocations stored after a NULL test is handed off",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define i32 @f(i1 %c, ptr %slot) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  %p = call noalias ptr @malloc(i64 4096)
+  br label %join
+b:
+  %r = call noalias ptr @malloc(i64 16)
+  br label %join
+join:
+  %q = phi ptr [ %p, %a ], [ %r, %b ]
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %fail, label %use
+use:
+  store ptr %q, ptr %slot
+  ret i32 0
+fail:
+  ret i32 1
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "NULL test of a phi of phis of allocations and null decides all",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %on, i1 %c) {
+entry:
+  br i1 %on, label %pick, label %none
+pick:
+  br i1 %c, label %a, label %b
+a:
+  %p = call noalias ptr @malloc(i64 4096)
+  br label %merge
+b:
+  %r = call noalias ptr @malloc(i64 16)
+  br label %merge
+merge:
+  %m = phi ptr [ %p, %a ], [ %r, %b ]
+  br label %join
+none:
+  br label %join
+join:
+  %q = phi ptr [ %m, %merge ], [ null, %none ]
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %out, label %use
+use:
+  call void @free(ptr %q)
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "second allocation made while the first is live still leaks the first",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c) {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  br i1 %c, label %a, label %join
+a:
+  %r = call noalias ptr @malloc(i64 4)
+  br label %join
+join:
+  %q = phi ptr [ %p, %entry ], [ %r, %a ]
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %out, label %use
+use:
+  call void @free(ptr %q)
+  br label %out
+out:
+  ret void
+}
+"#,
                 expected: &["E0007", "E0007"],
+            },
+            Case {
+                description: "phi of two allocations that is never freed still leaks both",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(i1 %c) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  %p = call noalias ptr @malloc(i64 4)
+  br label %join
+b:
+  %r = call noalias ptr @malloc(i64 4)
+  br label %join
+join:
+  %q = phi ptr [ %p, %a ], [ %r, %b ]
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %out, label %use
+use:
+  store i32 1, ptr %q
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &["E0007", "E0007"],
+            },
+            Case {
+                description: "phi that merges a parameter is not refined",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f(i1 %c, ptr %given) {
+entry:
+  br i1 %c, label %a, label %join
+a:
+  %p = call noalias ptr @malloc(i64 4)
+  br label %join
+join:
+  %q = phi ptr [ %p, %a ], [ %given, %entry ]
+  %isnull = icmp eq ptr %q, null
+  br i1 %isnull, label %out, label %use
+use:
+  br label %out
+out:
+  ret void
+}
+"#,
+                expected: &["E0007"],
             },
             Case {
                 description: "phi of null and an allocation made before the branch still leaks",
@@ -3779,5 +3918,174 @@ entry:
             .map(|d| d.code)
             .collect();
         assert_eq!(got, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn inttoptr_of_a_ptrtoint_keeps_the_pointer() {
+        // The kernel's `rcu_assign_pointer()` casts through `uintptr_t` before the store.
+        struct Case {
+            description: &'static str,
+            ir: &'static str,
+            expected: &'static [&'static str],
+        }
+        let cases = [
+            Case {
+                description: "store of a round-tripped pointer hands the allocation off",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(ptr %slot) {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  store volatile ptr %q, ptr %slot
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "returning a round-tripped pointer is not a leak",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define ptr @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  ret ptr %q
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a round trip that is never stored still leaks",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  store i64 1, ptr %q
+  ret void
+}
+"#,
+                expected: &["E0007"],
+            },
+            Case {
+                description: "use after free is found through a round trip",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  call void @free(ptr %p)
+  store i64 1, ptr %q
+  ret void
+}
+"#,
+                expected: &["E0002"],
+            },
+            Case {
+                description: "freeing the round-tripped pointer releases the allocation",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+
+define void @f() {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  call void @free(ptr %q)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a round trip stored into the object itself is a copy, not a borrow",
+                ir: r#"
+define void @f(ptr %s) {
+entry:
+  %next = getelementptr inbounds i8, ptr %s, i64 8
+  %i = ptrtoint ptr %s to i64
+  %q = inttoptr i64 %i to ptr
+  store volatile ptr %q, ptr %next
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "arithmetic on the integer still loses provenance",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(ptr %slot) {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i64
+  %t = or i64 %i, 1
+  %q = inttoptr i64 %t to ptr
+  store ptr %q, ptr %slot
+  ret void
+}
+"#,
+                expected: &["W0001", "E0007"],
+            },
+            Case {
+                description: "a round trip through a narrower integer truncates and is not folded",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(ptr %slot) {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i32
+  %q = inttoptr i32 %i to ptr
+  store ptr %q, ptr %slot
+  ret void
+}
+"#,
+                expected: &["W0001", "E0007"],
+            },
+            Case {
+                description: "an integer argument still loses provenance",
+                ir: r#"
+define void @f(i64 %i) {
+entry:
+  %q = inttoptr i64 %i to ptr
+  store i64 1, ptr %q
+  ret void
+}
+"#,
+                expected: &["W0001"],
+            },
+            Case {
+                description: "round trip of a parameter reports nothing",
+                ir: r#"
+define void @f(ptr %p, ptr %slot) {
+entry:
+  %i = ptrtoint ptr %p to i64
+  %q = inttoptr i64 %i to ptr
+  store ptr %q, ptr %slot
+  ret void
+}
+"#,
+                expected: &[],
+            },
+        ];
+        for c in &cases {
+            assert_eq!(codes(c.ir), c.expected, "{}", c.description);
+        }
     }
 }
