@@ -392,14 +392,21 @@ impl<'a> CallSite<'a> {
 ///
 /// C code that casts a pointer to `uintptr_t` and back (the kernel's `rcu_assign_pointer()`)
 /// still holds the same pointer, so the result keeps the provenance of `%p`. An `inttoptr`
-/// of any other integer is left alone and still reports W0001.
+/// of any other integer is left alone and still reports W0001, as is a round trip through an
+/// integer narrower than a pointer, which truncates.
 fn fold_int_round_trips(func: &Function) -> Cow<'_, Function> {
     let sources: HashMap<&str, &str> = func
         .blocks
         .iter()
         .flat_map(|b| &b.instructions)
         .filter_map(|i| match (&i.result, &i.kind) {
-            (Some(r), InstKind::PtrToInt { src }) => Some((r.as_str(), src.as_str())),
+            (
+                Some(r),
+                InstKind::PtrToInt {
+                    src,
+                    bits: Some(bits),
+                },
+            ) if *bits >= POINTER_BITS => Some((r.as_str(), src.as_str())),
             _ => None,
         })
         .collect();

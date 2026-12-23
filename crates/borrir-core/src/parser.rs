@@ -486,6 +486,7 @@ fn parse_instruction(
     } else if rhs.starts_with("ptrtoint ") {
         InstKind::PtrToInt {
             src: extract_cast_src(rhs),
+            bits: extract_cast_int_bits(rhs),
         }
     } else if rhs.starts_with("select ") {
         parse_select(rhs)
@@ -784,6 +785,13 @@ fn parse_cast(rhs: &str) -> InstKind {
 fn extract_cast_src(rhs: &str) -> String {
     let (left, _) = rhs.split_once(" to ").unwrap_or((rhs, ""));
     left.split_whitespace().last().unwrap_or("").to_string()
+}
+
+/// Width of the integer a cast produces (`ptrtoint ptr %p to i64` is 64).
+fn extract_cast_int_bits(rhs: &str) -> Option<u32> {
+    let (_, right) = rhs.split_once(" to ")?;
+    let ty = right.split([' ', ',']).next()?;
+    ty.strip_prefix('i')?.parse().ok()
 }
 
 fn parse_select(rhs: &str) -> InstKind {

@@ -132,6 +132,8 @@ pub enum InstKind {
     },
     PtrToInt {
         src: String,
+        /// Width of the integer result (`i64` is 64); `None` for a vector or unknown type.
+        bits: Option<u32>,
     },
     Select {
         cond: String,
@@ -212,7 +214,7 @@ impl Instruction {
             }
             InstKind::BitCast { src, .. }
             | InstKind::IntToPtr { src }
-            | InstKind::PtrToInt { src } => push_reg(&mut out, src),
+            | InstKind::PtrToInt { src, .. } => push_reg(&mut out, src),
             InstKind::Select {
                 cond,
                 true_val,

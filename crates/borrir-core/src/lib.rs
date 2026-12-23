@@ -3890,6 +3890,22 @@ entry:
                 expected: &["W0001", "E0007"],
             },
             Case {
+                description: "a round trip through a narrower integer truncates and is not folded",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+
+define void @f(ptr %slot) {
+entry:
+  %p = call noalias ptr @malloc(i64 8)
+  %i = ptrtoint ptr %p to i32
+  %q = inttoptr i32 %i to ptr
+  store ptr %q, ptr %slot
+  ret void
+}
+"#,
+                expected: &["W0001", "E0007"],
+            },
+            Case {
                 description: "an integer argument still loses provenance",
                 ir: r#"
 define void @f(i64 %i) {
