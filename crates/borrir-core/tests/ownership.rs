@@ -141,6 +141,55 @@ fn captured_slot_hands_off_contents() {
 }
 
 #[test]
+fn field_flags_load_twice() {
+    let ir = include_str!("ir/flag-field.ll");
+    // A NULL test of a field of one object is a flag like an integer parameter when the
+    // field is stable across the interval: the allocation guarded by one test owns nothing
+    // on the edge that takes the other. The stores and calls that break the interval are
+    // the plan's negatives — a store to the guard field, a callee that may write the
+    // object, another field, a variable index — and the base-register discipline's own: a
+    // re-load of the same place can be another pointer to the object, while a re-load of a
+    // different place cannot, in this model. A writer after the second test is outside the
+    // interval, and the fresh allocation between the tests (the node->dev store) is no
+    // object the base register held before it. Two loads in one block are their own pair
+    // whose interval is the whole block — `@same_block_pair_store_keeps_report` — which
+    // is also what keeps a loop from running between them unseen. All flagless: no
+    // option changes any row.
+    check_fixture(
+        ir,
+        &[
+            ("@store_between_keeps_report", "E0007"),
+            ("@mutating_callee_between_keeps_report", "E0007"),
+            ("@different_field_no_flag", "E0007"),
+            ("@variable_index_no_flag", "E0007"),
+            ("@reload_writer_keeps_report", "E0007"),
+            ("@same_block_pair_store_keeps_report", "E0007"),
+        ],
+    );
+}
+
+#[test]
+fn field_flags_compiled_probe() {
+    // The clang-compiled probe of `docs/probes/guard.c`. Without the corpus flags the
+    // allocator between the tests receives the base register, and an argument an external
+    // callee may write through breaks the interval — the flag stays retired and the node
+    // leaks. With them the allocator reads the object only (`--assume-external-reads`),
+    // the interval is writer-free and the two tests are one flag; the hand-off under the
+    // second test needs `--escape-on-call` to clear the other edge.
+    let ir = include_str!("ir/clang-guard.ll");
+    check_fixture(ir, &[("@register_thing", "E0007")]);
+    check_fixture_opts(
+        ir,
+        &CheckOptions {
+            escape_on_call: true,
+            assume_external_reads: true,
+            ..CheckOptions::default()
+        },
+        &[],
+    );
+}
+
+#[test]
 fn frees_rule_argument_names_memory() {
     let ir = include_str!("ir/frees-through.ll");
     // A frees-rule argument that names the stack slot (`destroy(&w)`) frees what the
