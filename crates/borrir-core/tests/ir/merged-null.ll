@@ -158,3 +158,31 @@ success:
 fail:
   ret ptr null
 }
+
+; Testing failure twice must not resurrect the original after cleanup.
+define void @resize_twice(i1 %c) {
+entry:
+  %p = call noalias ptr @malloc(i64 4)
+  br i1 %c, label %a, label %b
+a:
+  %r = call ptr @realloc(ptr %p, i64 8)
+  br label %join
+b:
+  %s = call ptr @realloc(ptr %p, i64 16)
+  br label %join
+join:
+  %q = phi ptr [ %r, %a ], [ %s, %b ]
+  %fail = icmp eq ptr %q, null
+  br i1 %fail, label %out, label %ok
+ok:
+  call void @free(ptr %q)
+  ret void
+out:
+  call void @free(ptr %p)
+  br i1 %fail, label %again, label %end
+again:
+  call void @free(ptr %p)
+  br label %end
+end:
+  ret void
+}

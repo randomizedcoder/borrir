@@ -1172,10 +1172,9 @@ impl<'a> Analysis<'a> {
                 if iter_guard > nblocks * 32 + 64 {
                     break;
                 }
-                let Some(in_state) = in_states[bi].clone() else {
+                let Some(mut state) = in_states[bi].clone() else {
                     continue;
                 };
-                let mut state = in_state.clone();
                 for inst in &func.blocks[bi].instructions {
                     transfer.apply(inst, &mut state);
                 }
@@ -3326,8 +3325,10 @@ fn refine_null_edge(
         }
     }
     for old in tested.iter().filter_map(|r| facts.realloc_links.get(r)) {
-        if let Some(before) = state.get(&format!("{BEFORE_REALLOC}{old}")) {
-            out.insert(old.clone(), before.clone());
+        // Restore once. A later test of the same result must not undo a
+        // free or hand-off performed in the failure handler.
+        if let Some(before) = out.remove(&format!("{BEFORE_REALLOC}{old}")) {
+            out.insert(old.clone(), before);
         }
     }
     out

@@ -24,6 +24,7 @@ fn merged_null() {
             ("@mixed", "E0007"),
             ("@mixed", "E0007"),
             ("@previous", "E0007"),
+            ("@resize_twice", "E0002"),
         ],
     );
     assert!(result.diagnostics[0].message.contains("`%p`"));
