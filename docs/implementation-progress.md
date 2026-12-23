@@ -6,6 +6,11 @@ thing after any change to a work item's state, and before opening a PR; the log
 is the reason this file exists, so an entry should record what was measured,
 not what was intended.
 
+What the scans _find_ — the corpus inventories, the false-positive families,
+and the queue of leads to investigate at source — is the
+[findings record](findings/README.md) (`findings/scans.md`, `findings/leads.md`);
+this file stays the checker-side story.
+
 Statuses: `todo` → `reproduced` → `in-progress` (branch exists) →
 `in-review` (PR open) → `done` (merged to main) — plus `blocked` and `dropped`
 with a reason.
@@ -17,9 +22,9 @@ with a reason.
 | S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo        | —                      | —   | first item; enables the rest                           |
 | K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review   | `kernel-err-bands`     | #4  | PR open; netlink scan measured, see 2026-12-22 log     |
 | K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review   | `kernel-slot-handoff`  | #5  | PR open; see 2026-12-23 log                            |
-| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review   | `kernel-frees-through` | #6  | PR open; see 2026-12-23 log                                           |
+| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review   | `kernel-frees-through` | #6  | PR open; see 2026-12-23 log                            |
 | K2c  | same-module frees hop (`destroy` → inner free)                | todo        | —                      | —   | decide after K2b; may stay a harness-rules concern     |
-| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-progress | `kernel-field-flag`    | —   | fix + tests on the branch; see 2026-12-24 log                         |
+| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-progress | `kernel-field-flag`    | —   | fix + tests on the branch; see 2026-12-24 log          |
 | K4   | W0001 only when the synthesized pointer is dereferenced       | reproduced  | —                      | —   | probe `w0001.c`; 4 warnings, none dereferenced         |
 | K5   | E0005 families (setup-object, list backlink)                  | todo        | —                      | —   | collect fresh reproducers first                        |
 | K6   | E0003/E0004/E0006 aggregate idioms                            | todo        | —                      | —   | reconcile against `feat/c-ownership-refinements` first |
@@ -45,7 +50,7 @@ pipeline (`clang -O0 -Xclang -disable-O0-optnone -gline-tables-only` →
 | `shapes.c` `uaf_via_container_of`            | control | E0002 ×2 (correct)            | unchanged — must stay found        |
 | `shapes.c` `reload_null_test`                | K2a     | **E0007 (false)**             | clean since `kernel-slot-handoff`  |
 | `slot.c` `f`                                 | K2b     | **E0007 (false)**             | clean since `kernel-frees-through` |
-| `guard.c` `register_thing`                   | K3      | **E0007 (false)**             | clean since `kernel-field-flag` |
+| `guard.c` `register_thing`                   | K3      | **E0007 (false)**             | clean since `kernel-field-flag`    |
 | `iserr.c` `f`                                | K1      | **E0007 (false)** at 34b4b7b  | clean since `kernel-err-bands`     |
 | `w0001.c` `err_ptr`/`untag`/`ptv`/`tag`      | K4      | W0001 ×4                      | note-severity W0001                |
 | `w0001.c` `ret_const_err`                    | control | silent (constant `inttoptr`)  | unchanged                          |
