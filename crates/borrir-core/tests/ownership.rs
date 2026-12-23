@@ -141,6 +141,57 @@ fn captured_slot_hands_off_contents() {
 }
 
 #[test]
+fn frees_rule_argument_names_memory() {
+    let ir = include_str!("ir/frees-through.ll");
+    // A frees-rule argument that names the stack slot (`destroy(&w)`) frees what the
+    // slot holds at the call — the same last-store reading a load of the slot gets
+    // — and the same for a field of an owned heap object. Memory a call may have
+    // written in between names nothing: the callee may have replaced the contents,
+    // and whoever replaced a slot did not have to free what was in it (unlike a
+    // heap field, whose writer had to release the old value to store a new one).
+    // The slot's own root is claimed by every call naming it, so the second claim
+    // in @freed_twice_claims_once is the pre-existing reading of the slot
+    // argument, while the contents are claimed exactly once.
+    check_fixture(
+        ir,
+        &[
+            ("@two_values_not_freed", "E0007"),
+            ("@two_values_not_freed", "E0007"),
+            ("@non_frees_callee", "E0007"),
+            ("@capture_before_free", "E0007"),
+            ("@freed_twice_claims_once", "E0002"),
+            ("@field_two_values_not_freed", "E0007"),
+            ("@field_two_values_not_freed", "E0007"),
+        ],
+    );
+    // --escape-on-call hands the contents of a captured slot off with the slot, so
+    // the allocations in @non_frees_callee and @capture_before_free escape there;
+    // the frees-rule claims themselves are flag-independent.
+    check_fixture_opts(
+        ir,
+        &CheckOptions {
+            escape_on_call: true,
+            ..CheckOptions::default()
+        },
+        &[
+            ("@two_values_not_freed", "E0007"),
+            ("@two_values_not_freed", "E0007"),
+            ("@freed_twice_claims_once", "E0002"),
+            ("@field_two_values_not_freed", "E0007"),
+            ("@field_two_values_not_freed", "E0007"),
+        ],
+    );
+}
+
+#[test]
+fn frees_through_compiled_probe() {
+    // The clang-compiled probe of `docs/probes/slot.c`: the callee frees the
+    // slot's contents, and the allocation never reaches another register.
+    let ir = include_str!("ir/clang-frees-through.ll");
+    check_fixture(ir, &[]);
+}
+
+#[test]
 fn captured_slot_load_names_stored_pointer() {
     // The clang-compiled probe of the shape in `captured-slot.ll`: the NULL guard
     // reads the slot *before* the capturing call, and that read alone is what makes

@@ -673,6 +673,10 @@ struct Analysis<'a> {
     /// The one pointer a stack slot ever holds, even when the slot's address travels to a
     /// callee; see `build`.
     slot_contents: HashMap<&'a str, &'a str>,
+    /// What a frees-rule argument that names memory holds at its call, keyed by the call's
+    /// position: the argument register, the register that memory holds, and whether a callee
+    /// may have replaced it; see `build`.
+    frees_through: HashMap<(usize, usize), Vec<(&'a str, &'a str, bool)>>,
     /// Predecessor block indices of each block.
     preds: Vec<Vec<usize>>,
     live_after: Vec<Vec<HashSet<String>>>,
@@ -1073,6 +1077,72 @@ impl<'a> Analysis<'a> {
 
         derived_from.extend(&copies);
 
+        // A frees-rule argument can name the memory that holds the allocation rather than the
+        // allocation itself: `destroy(&w)` frees what the slot holds at the call, and the same
+        // reading extends to a heap object's field. The contents are named by the same rule a
+        // load of that memory gets -- the last store this function can still see -- so memory
+        // a callee may have replaced is not named as freed but released: the callee had to
+        // free the old value to store a new one.
+        let mut frees_through: HashMap<(usize, usize), Vec<(&str, &str, bool)>> = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for (ii, inst) in blk.instructions.iter().enumerate() {
+                let InstKind::Call {
+                    callee,
+                    is_asm,
+                    args,
+                    attrs,
+                    ..
+                } = &inst.kind
+                else {
+                    continue;
+                };
+                let site = CallSite::new(callee, callees, *is_asm, attrs, opts);
+                for (idx, arg) in args.iter().enumerate() {
+                    if !arg.is_ptr || site.effect(idx, arg) != ArgEffect::Free {
+                        continue;
+                    }
+                    // The stack slot the argument names, through the gep/bitcast chain.
+                    let mut base = arg.value.as_str();
+                    for _ in 0..=derived_from.len() {
+                        if clean_slots.contains(base) {
+                            if let Some(v) = slot_load_names_last_store(
+                                base,
+                                bi,
+                                ii,
+                                &slot_store_pos,
+                                &slot_call_pos,
+                                &slot_contents,
+                                &succs,
+                            ) {
+                                frees_through.entry((bi, ii)).or_default().push((
+                                    arg.value.as_str(),
+                                    v,
+                                    false,
+                                ));
+                            }
+                            break;
+                        }
+                        match derived_from.get(base) {
+                            Some(&b) => base = b,
+                            None => break,
+                        }
+                    }
+                }
+            }
+        }
+        for ((bi, ii), found) in HeapFields::new(
+            func,
+            &roots,
+            callees,
+            &declared_opts,
+            &copies,
+            &followed_slots,
+        )
+        .frees_field_contents(&succs)
+        {
+            frees_through.entry((bi, ii)).or_default().extend(found);
+        }
+
         // Every register that holds a clobbered load: the load itself, or an exact copy of it.
         let mut maybe_replaced: HashMap<String, String> = HashMap::new();
         for reg in clobbered_loads.keys().chain(copies.keys()) {
@@ -1338,6 +1408,7 @@ impl<'a> Analysis<'a> {
                 roots: &roots,
                 maybe_replaced: &maybe_replaced,
                 slot_contents: &slot_contents,
+                frees_through: &frees_through,
                 realloc_links: &realloc_links,
                 callees,
                 opts,
@@ -1352,8 +1423,8 @@ impl<'a> Analysis<'a> {
                 let Some(mut state) = in_states[bi].clone() else {
                     continue;
                 };
-                for inst in &func.blocks[bi].instructions {
-                    transfer.apply(inst, &mut state);
+                for (ii, inst) in func.blocks[bi].instructions.iter().enumerate() {
+                    transfer.apply(inst, (bi, ii), &mut state);
                 }
                 out_states[bi] = Some(state.clone());
 
@@ -1402,6 +1473,7 @@ impl<'a> Analysis<'a> {
             flag_guards,
             maybe_replaced,
             slot_contents,
+            frees_through,
             preds,
             live_after,
             init_state,
@@ -1420,6 +1492,7 @@ impl<'a> Analysis<'a> {
             roots: &self.roots,
             maybe_replaced: &self.maybe_replaced,
             slot_contents: &self.slot_contents,
+            frees_through: &self.frees_through,
             realloc_links: &self.realloc_links,
             callees: self.callees,
             opts,
@@ -1431,7 +1504,7 @@ impl<'a> Analysis<'a> {
 
             for (ii, inst) in blk.instructions.iter().enumerate() {
                 if inst.meta.unsafe_ok {
-                    transfer.apply(inst, &mut state);
+                    transfer.apply(inst, (bi, ii), &mut state);
                     continue;
                 }
 
@@ -1750,7 +1823,7 @@ impl<'a> Analysis<'a> {
                 }
 
                 // Advance ownership state for this instruction.
-                transfer.apply(inst, &mut state);
+                transfer.apply(inst, (bi, ii), &mut state);
             }
         }
     }
@@ -1994,6 +2067,7 @@ struct Transfer<'a> {
     roots: &'a BTreeMap<String, RootInfo>,
     maybe_replaced: &'a HashMap<String, String>,
     slot_contents: &'a HashMap<&'a str, &'a str>,
+    frees_through: &'a HashMap<(usize, usize), Vec<(&'a str, &'a str, bool)>>,
     realloc_links: &'a HashMap<String, String>,
     callees: &'a HashMap<String, CalleeSummary>,
     opts: &'a CheckOptions,
@@ -2005,8 +2079,14 @@ struct Transfer<'a> {
 const BEFORE_REALLOC: &str = "before realloc ";
 
 impl Transfer<'_> {
-    /// Advance `state` across `inst`.
-    fn apply(&self, inst: &Instruction, state: &mut BTreeMap<String, OwnState>) {
+    /// Advance `state` across the instruction at `pos` (its block, and its index in that
+    /// block).
+    fn apply(
+        &self,
+        inst: &Instruction,
+        pos: (usize, usize),
+        state: &mut BTreeMap<String, OwnState>,
+    ) {
         match &inst.kind {
             InstKind::Store {
                 val,
@@ -2096,6 +2176,26 @@ impl Transfer<'_> {
                     // pointer does not leak either way, and may or may not be freed here.
                     if let Some(stored) = self.maybe_replaced.get(&arg.value) {
                         self.escape(stored, false, state);
+                    }
+                    // A frees-rule argument can name the memory that holds the allocation
+                    // instead of the allocation itself: `destroy(&w)` frees what the slot
+                    // holds at the call. The contents are named by the same reading a load of
+                    // that memory gets, and contents a callee may have replaced are released
+                    // rather than freed: the callee had to free the old value to store a new
+                    // one.
+                    if let Some(through) = self.frees_through.get(&pos) {
+                        for &(arg_reg, contents, replaced) in through {
+                            if arg_reg != arg.value.as_str() {
+                                continue;
+                            }
+                            if replaced {
+                                self.escape(contents, false, state);
+                            } else if let Some(p) = self.prov.get(contents) {
+                                for root in &p.roots {
+                                    consume(root, &update, state);
+                                }
+                            }
+                        }
                     }
                     let Some(p) = self.prov.get(&arg.value) else {
                         continue;
@@ -3029,12 +3129,10 @@ impl<'a, 'c> HeapFields<'a, 'c> {
         None
     }
 
-    /// Every load of a field this function stored a register in.
-    ///
-    /// The register cannot have been assigned anew since the store: a field is known at a load
-    /// only when every path to the load stored that register, so the register's one definition
-    /// dominates the load.
-    fn loads(&self, succs: &[Vec<usize>]) -> FieldLoads<'a> {
+    /// The field values at the entry of each block, converged: a field is kept only while
+    /// every path to the block stored the same register in it. A join only ever removes
+    /// fields or marks them clobbered, so this ends.
+    fn entry_values(&self, succs: &[Vec<usize>]) -> Vec<Option<FieldValues<'a>>> {
         let blocks = &self.func.blocks;
         let mut in_values: Vec<Option<FieldValues<'a>>> = vec![None; blocks.len()];
         let mut worklist: VecDeque<usize> = VecDeque::new();
@@ -3042,7 +3140,6 @@ impl<'a, 'c> HeapFields<'a, 'c> {
             in_values[0] = Some(FieldValues::new());
             worklist.push_back(0);
         }
-        // A join only ever removes fields or marks them clobbered, so this ends.
         while let Some(bi) = worklist.pop_front() {
             let Some(mut values) = in_values[bi].clone() else {
                 continue;
@@ -3067,6 +3164,17 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                 }
             }
         }
+        in_values
+    }
+
+    /// Every load of a field this function stored a register in.
+    ///
+    /// The register cannot have been assigned anew since the store: a field is known at a load
+    /// only when every path to the load stored that register, so the register's one definition
+    /// dominates the load.
+    fn loads(&self, succs: &[Vec<usize>]) -> FieldLoads<'a> {
+        let in_values = self.entry_values(succs);
+        let blocks = &self.func.blocks;
 
         let mut loads = FieldLoads::default();
         for (blk, values) in blocks.iter().zip(in_values) {
@@ -3096,6 +3204,61 @@ impl<'a, 'c> HeapFields<'a, 'c> {
             }
         }
         loads
+    }
+
+    /// What a frees-rule argument that names a heap object's field frees: the register that
+    /// field holds at the call, and whether a callee may have replaced it. The contents are
+    /// read before the call, which is also the position the caller's free applies to.
+    fn frees_field_contents(
+        &self,
+        succs: &[Vec<usize>],
+    ) -> HashMap<(usize, usize), Vec<(&'a str, &'a str, bool)>> {
+        let in_values = self.entry_values(succs);
+        let blocks = &self.func.blocks;
+        let mut found: HashMap<(usize, usize), Vec<(&'a str, &'a str, bool)>> = HashMap::new();
+        for (bi, blk) in blocks.iter().enumerate() {
+            let Some(mut values) = in_values[bi].clone() else {
+                continue;
+            };
+            for (ii, inst) in blk.instructions.iter().enumerate() {
+                if let InstKind::Call {
+                    callee,
+                    is_asm,
+                    args,
+                    attrs,
+                    ..
+                } = &inst.kind
+                {
+                    let site = CallSite::new(callee, self.callees, *is_asm, attrs, self.opts);
+                    for (idx, arg) in args.iter().enumerate() {
+                        if !arg.is_ptr || site.effect(idx, arg) != ArgEffect::Free {
+                            continue;
+                        }
+                        let Some(Address { root, path }) = self.address(&arg.value) else {
+                            continue;
+                        };
+                        // The argument must name a field one step into the object: an
+                        // argument that names the object itself (`kfree(obj)`) frees the
+                        // object, not what its first member happens to hold.
+                        let Some(path) = path.filter(|p| !p.is_empty()) else {
+                            continue;
+                        };
+                        if !is_heap_root(self.roots, root) {
+                            continue;
+                        }
+                        if let Some(field) = values.get(&(root, path)) {
+                            found.entry((bi, ii)).or_default().push((
+                                arg.value.as_str(),
+                                field.stored,
+                                field.clobbered,
+                            ));
+                        }
+                    }
+                }
+                self.apply(inst, &mut values);
+            }
+        }
+        found
     }
 
     /// Advance `values` across `inst`.
@@ -3396,7 +3559,18 @@ fn slot_load_names_last_store<'a>(
     succs: &[Vec<usize>],
 ) -> Option<&'a str> {
     let stored = stores.get(slot)?;
-    let called = calls.get(slot).map(|v| v.as_slice()).unwrap_or(&[]);
+    // A call at the query position is the query itself: a frees-rule call asking what the
+    // slot holds at that call cannot have written the slot before its own entry, and a load
+    // cannot share its position with a call at all.
+    let called: Vec<(usize, usize)> = calls
+        .get(slot)
+        .map(|v| {
+            v.iter()
+                .copied()
+                .filter(|&(cb, ci)| (cb, ci) != (bi, ii))
+                .collect()
+        })
+        .unwrap_or_default();
     // The last store in this block before the load, with no call over the slot's
     // address in between. A later store in the same block does not matter.
     if let Some(&(val, _, si)) = stored

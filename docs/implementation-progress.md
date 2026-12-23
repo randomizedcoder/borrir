@@ -12,19 +12,19 @@ with a reason.
 
 ## Item status
 
-| Item | What                                                          | Status      | Branch             | PR  | Notes                                                                 |
-| ---- | ------------------------------------------------------------- | ----------- | ------------------ | --- | --------------------------------------------------------------------- |
-| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo        | —                  | —   | first item; enables the rest                                          |
-| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review   | `kernel-err-bands` | #4  | PR open; netlink scan measured, see 2026-12-22 log                   |
-| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-progress | `kernel-slot-handoff` | — | fix + tests on the branch; see 2026-12-23 log                        |
-| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | reproduced  | —                  | —   | probe `slot.c`; false E0007 confirmed 2026-12-22                      |
-| K2c  | same-module frees hop (`destroy` → inner free)                | todo        | —                  | —   | decide after K2b; may stay a harness-rules concern                    |
-| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | reproduced  | —                  | —   | probe `guard.c`; false E0007 confirmed 2026-12-22                     |
-| K4   | W0001 only when the synthesized pointer is dereferenced       | reproduced  | —                  | —   | probe `w0001.c`; 4 warnings, none dereferenced                        |
-| K5   | E0005 families (setup-object, list backlink)                  | todo        | —                  | —   | collect fresh reproducers first                                       |
-| K6   | E0003/E0004/E0006 aggregate idioms                            | todo        | —                  | —   | reconcile against `feat/c-ownership-refinements` first                |
-| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo        | —                  | —   | after K1–K3                                                           |
-| S3   | clippy in CI                                                  | todo        | —                  | —   | any time                                                              |
+| Item | What                                                          | Status      | Branch                | PR  | Notes                                                  |
+| ---- | ------------------------------------------------------------- | ----------- | --------------------- | --- | ------------------------------------------------------ |
+| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo        | —                     | —   | first item; enables the rest                           |
+| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review   | `kernel-err-bands`    | #4  | PR open; netlink scan measured, see 2026-12-22 log     |
+| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review   | `kernel-slot-handoff` | #5  | PR open; see 2026-12-23 log                                           |
+| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-progress | `kernel-frees-through` | —   | fix + tests on the branch; see 2026-12-23 log                         |
+| K2c  | same-module frees hop (`destroy` → inner free)                | todo        | —                     | —   | decide after K2b; may stay a harness-rules concern     |
+| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | reproduced  | —                     | —   | probe `guard.c`; false E0007 confirmed 2026-12-22      |
+| K4   | W0001 only when the synthesized pointer is dereferenced       | reproduced  | —                     | —   | probe `w0001.c`; 4 warnings, none dereferenced         |
+| K5   | E0005 families (setup-object, list backlink)                  | todo        | —                     | —   | collect fresh reproducers first                        |
+| K6   | E0003/E0004/E0006 aggregate idioms                            | todo        | —                     | —   | reconcile against `feat/c-ownership-refinements` first |
+| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo        | —                     | —   | after K1–K3                                            |
+| S3   | clippy in CI                                                  | todo        | —                     | —   | any time                                               |
 
 Cross-branch context at the time of writing: PR 3 (`kernel-leak-shapes`) is
 open; PRs 1–2 are drafts; `feat/c-ownership-refinements` (15 commits) and its
@@ -40,17 +40,17 @@ pipeline (`clang -O0 -Xclang -disable-O0-optnone -gline-tables-only` →
 `ownership.py` annotate → `borrir check --escape-on-call
 --assume-external-reads`).
 
-| Probe (function)                             | Item    | Behaviour at 34b4b7b          | Target                         |
-| -------------------------------------------- | ------- | ----------------------------- | ------------------------------ |
-| `shapes.c` `uaf_via_container_of`            | control | E0002 ×2 (correct)            | unchanged — must stay found    |
+| Probe (function)                             | Item    | Behaviour at 34b4b7b          | Target                            |
+| -------------------------------------------- | ------- | ----------------------------- | --------------------------------- |
+| `shapes.c` `uaf_via_container_of`            | control | E0002 ×2 (correct)            | unchanged — must stay found       |
 | `shapes.c` `reload_null_test`                | K2a     | **E0007 (false)**             | clean since `kernel-slot-handoff` |
-| `slot.c` `f`                                 | K2b     | **E0007 (false)**             | clean                          |
-| `guard.c` `register_thing`                   | K3      | **E0007 (false)**             | clean                          |
-| `iserr.c` `f`                                | K1      | **E0007 (false)** at 34b4b7b  | clean since `kernel-err-bands` |
-| `w0001.c` `err_ptr`/`untag`/`ptv`/`tag`      | K4      | W0001 ×4                      | note-severity W0001            |
-| `w0001.c` `ret_const_err`                    | control | silent (constant `inttoptr`)  | unchanged                      |
-| `retphi.c` `f`, `g`                          | control | clean (per-edge return views) | unchanged                      |
-| `retphi.c` `g` early `return 0` + phi return | control | clean                         | unchanged                      |
+| `slot.c` `f`                                 | K2b     | **E0007 (false)**             | clean since `kernel-frees-through` |
+| `guard.c` `register_thing`                   | K3      | **E0007 (false)**             | clean                             |
+| `iserr.c` `f`                                | K1      | **E0007 (false)** at 34b4b7b  | clean since `kernel-err-bands`    |
+| `w0001.c` `err_ptr`/`untag`/`ptv`/`tag`      | K4      | W0001 ×4                      | note-severity W0001               |
+| `w0001.c` `ret_const_err`                    | control | silent (constant `inttoptr`)  | unchanged                         |
+| `retphi.c` `f`, `g`                          | control | clean (per-edge return views) | unchanged                         |
+| `retphi.c` `g` early `return 0` + phi return | control | clean                         | unchanged                         |
 
 Re-verify the whole matrix after each item lands; the controls are the
 regression half of the suite. To re-run:
@@ -92,7 +92,67 @@ and the "only reachable with the value an ERR_PTR" rows (K1).
 `rt6_insert_exception()` is clear since `kernel-slot-handoff` (2026-12-23);
 its two E0007s were the bucket allocation, not the exception.
 
+The NFS surface is measurable again: the compile DB
+(`/nix/store/lyw6zll...-xtcp2-linux-borrir-compile-db-nfs`, 170 files) and the
+rules (`92ee5a2da:nix/borrir/driver/rules/nfs.json`, 26 rows) both recover from
+the pre-postfilter branch; the tree's `sockptr.h` needs clang 22.1.8 (the
+`__builtin_infer_alloc_token` builtin), so that clang leads the PATH. At the
+K2b branch: 1740 findings, 211 E0007, 1041 W0001 — byte-identical before and
+after K2b.
+
 ## Work log
+
+### 2026-12-23 — K2b implemented on `kernel-frees-through`
+
+- A frees-rule argument can name the memory that holds the allocation, not the
+  allocation itself. `frees_through` (built in `Analysis::build`, keyed by the
+  call's block and index) records, per such argument:
+  - the stack slot case — the argument resolves through the gep/bitcast chain
+    to a plain-pointer slot, and `slot_load_names_last_store` names what the
+    slot holds at the call. That is exactly the reading a load of the slot
+    gets, so the shared guard comes free: a call that may have written the slot
+    between the last store and the frees call kills the naming, and the frees
+    call itself is excluded from those calls (a call at the query position
+    cannot have written the slot before its own entry — the one change
+    `slot_load_names_last_store` needed).
+  - the heap-object-field case — a constant-path `getelementptr` into an owned
+    heap object, whose contents the `HeapFields` dataflow names at the call
+    (`frees_field_contents`; the entry-value fixpoint is now shared with
+    `loads`). A field a callee may have written (`clobbered`) is released, not
+    freed: whoever replaced it had to free the old value — the same reading
+    `maybe_replaced` gives the value form. The argument must name a field one
+    step into the object: `kfree(obj)` frees the object, not what its first
+    member happens to hold — the first draft missed that, and four existing
+    table tests (containment-chain, escape, return-merge, failed-realloc)
+    caught it by clearing findings that must stay.
+- The contents are claimed once: after a first frees-through-slot call the slot
+  may hold anything, so a second call naming it frees nothing the checker can
+  see (`@freed_twice_claims_once`, which also pins the pre-existing claim each
+  call makes on the slot's own root).
+- **The plan's model of the queue rows was wrong, again.** The NFS family
+  (`rsi_free()` / `free_svc_cred()`) never goes through a frees-rule argument:
+  the survey of every frees-rule call site in the NFS E0007 files (400+ sites —
+  `kfree`, `kmem_cache_free`, `kvfree_call_rcu`, `rpc_put_task`, ...) shows all
+  of them taking a plain register, none naming a slot or a field. The family is
+  the same-module hop the plan split off as K2c: the caller hands a stack
+  aggregate (`rsi_free(&rsikey)`) or an object field
+  (`free_svc_cred(&rsci->cred)`) to a same-module static that loads the field
+  and calls `kfree` on the value. K2b's direct shape is the checker-grade
+  building block, not a queue answer.
+- Measured, honestly: **0 marginal rows on every surface** — netlink (canonical
+  roots: 3200 findings, 129 E0007; and the whole `net/` + `drivers/net/` tree:
+  370 files, 4379 findings), iproute2 (48 E0007) and NFS (211 E0007) all
+  byte-identical between the `kernel-slot-handoff` tip and this branch. K2b's
+  payoff is the frees-rule semantics: an address-taking freer annotated
+  `frees: 0` used to free the wrong object (the container a field argument
+  names); now it frees what the memory holds, so a rules author can annotate
+  `gss_delete_sec_context`-style freers correctly.
+- `slot.c`'s probe now checks clean (compiled and hand-written). Fixtures:
+  `frees-through.ll` (9 functions — the slot and field positives, the
+  two-values, non-frees-callee, capture-before-free and freed-twice
+  negatives) and `clang-frees-through.ll` (the compiled probe); 57 tests,
+  `nix flake check` green, both xtcp2 selftests pass unchanged (10/12 rows —
+  no rules changed, so no fixture row needed adjudicating).
 
 ### 2026-12-23 — K2a implemented on `kernel-slot-handoff`
 
@@ -120,10 +180,10 @@ its two E0007s were the bucket allocation, not the exception.
     escape. The hand-off through a store into memory that outlives the frame
     needs no flag — that is the pre-existing rule for direct stores.
 - The plan's minimal version (contents-escape only, reloads untracked)
-clears nothing by itself, not even its own clang-compiled probe: the C NULL
-guard right after the assignment reads the slot *before* the capturing call,
-and that read alone keeps the NULL edge from clearing anything. The reload
-tracking above is load-bearing, not a follow-on.
+  clears nothing by itself, not even its own clang-compiled probe: the C NULL
+  guard right after the assignment reads the slot _before_ the capturing call,
+  and that read alone keeps the NULL edge from clearing anything. The reload
+  tracking above is load-bearing, not a follow-on.
 - The real `rt6_insert_exception` (`net/ipv6/route.c`): its two E0007s are
   the `kzalloc_objs` bucket. The slot first receives the old bucket read
   from `nh->rt6i_exception_bucket` (possibly NULL), then the freshly
@@ -144,11 +204,11 @@ tracking above is load-bearing, not a follow-on.
   working tree, not a checker change.
 - iproute2 scan: 49 → 48 E0007, the diff exactly one row —
   `em_ipset.c:182 parse_dirs()`, the textbook minimal shape: `saved =
-  strdup(...)` stored once into the `tmp` slot, `strsep(&tmp, ...)` may
+strdup(...)` stored once into the `tmp` slot, `strsep(&tmp, ...)` may
   capture it, `free(saved)` on every path. Everything else byte-identical
   (167 E0008, 1 W0001).
 - Both selftests pass (kernel 10 rows, iproute2 12 rows, no failures);
-`nix flake check` green. Fixtures: `captured-slot.ll` (12 functions: the
+  `nix flake check` green. Fixtures: `captured-slot.ll` (12 functions: the
   capture positives and the after-capture, before-store, ambiguous-slot,
   nocapture and intervening-store negatives), `clang-captured-slot.ll` (the
   compiled probe), table-pinned under default and `escape_on_call` options.
