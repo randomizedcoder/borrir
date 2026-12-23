@@ -15,8 +15,8 @@ with a reason.
 | Item | What                                                          | Status      | Branch             | PR  | Notes                                                                 |
 | ---- | ------------------------------------------------------------- | ----------- | ------------------ | --- | --------------------------------------------------------------------- |
 | S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo        | —                  | —   | first item; enables the rest                                          |
-| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-progress | `kernel-err-bands` | —   | fix + tests on the branch; see 2026-12-22 log                         |
-| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | reproduced  | —                  | —   | probe `shapes.c`/`reload_null_test`; false E0007 confirmed 2026-12-22 |
+| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review   | `kernel-err-bands` | #4  | PR open; netlink scan measured, see 2026-12-22 log                   |
+| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-progress | `kernel-slot-handoff` | — | fix + tests on the branch; see 2026-12-23 log                        |
 | K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | reproduced  | —                  | —   | probe `slot.c`; false E0007 confirmed 2026-12-22                      |
 | K2c  | same-module frees hop (`destroy` → inner free)                | todo        | —                  | —   | decide after K2b; may stay a harness-rules concern                    |
 | K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | reproduced  | —                  | —   | probe `guard.c`; false E0007 confirmed 2026-12-22                     |
@@ -43,7 +43,7 @@ pipeline (`clang -O0 -Xclang -disable-O0-optnone -gline-tables-only` →
 | Probe (function)                             | Item    | Behaviour at 34b4b7b          | Target                         |
 | -------------------------------------------- | ------- | ----------------------------- | ------------------------------ |
 | `shapes.c` `uaf_via_container_of`            | control | E0002 ×2 (correct)            | unchanged — must stay found    |
-| `shapes.c` `reload_null_test`                | K2a     | **E0007 (false)**             | clean                          |
+| `shapes.c` `reload_null_test`                | K2a     | **E0007 (false)**             | clean since `kernel-slot-handoff` |
 | `slot.c` `f`                                 | K2b     | **E0007 (false)**             | clean                          |
 | `guard.c` `register_thing`                   | K3      | **E0007 (false)**             | clean                          |
 | `iserr.c` `f`                                | K1      | **E0007 (false)** at 34b4b7b  | clean since `kernel-err-bands` |
@@ -80,12 +80,78 @@ xtcp2 `92ee5a2da` recovered if the branch has moved on.
 
 (\*) re-measured on this branch's `roots.nix`: 169 E0007 / 833 W0001 at
 `kernel-leak-shapes` 34b4b7b before K1, 127 E0007 after (see the log).
+Re-measured again for K2a (2026-12-23): 129 E0007 both before and after —
+byte-identical reports. The 2 extra rows against the recorded 127 are the
+xtcp2 working tree's untracked `rules/kernel.json` gaining `vmalloc`/
+`kmalloc_array` coverage since the K1 run, not a checker change: both rows
+appear in the K1-tip build too.
 
 Queue rows to watch: `rt6_insert_exception()` and `udp_tunnel_nic_register()`
 (the PR 3 not-covered shapes), the `rsi_free()`/`free_svc_cred()` family (K2b),
 and the "only reachable with the value an ERR_PTR" rows (K1).
+`rt6_insert_exception()` is clear since `kernel-slot-handoff` (2026-12-23);
+its two E0007s were the bucket allocation, not the exception.
 
 ## Work log
+
+### 2026-12-23 — K2a implemented on `kernel-slot-handoff`
+
+- The captured slot hands off its contents in three connected pieces
+  (checker `build`/`Transfer`):
+  - `slot_contents` — the one pointer a plain-pointer stack slot ever holds,
+    computed like `unique_slot_value` but without the not-passed-on filter
+    (a slot may be both passed on and uniquely filled). When
+    `--escape-on-call` and a call may capture such a slot's address, the
+    stored value's roots escape with the slot (`escape(val, contents=true)`),
+    the exact analogue of what the flag does for a direct pointer argument.
+  - tracked reloads — a load of a passed-on slot names the stored pointer
+    while this function can still see the store: the closest earlier store
+    in the same block, or (cross-block) the unique-value every-path rule for
+    one-valued slots, or — the shape `rt6_insert_exception` actually has —
+    for a multi-valued slot, the one store block every path to the load
+    passes, with no other store able to sit between it and the load and no
+    call over the slot's address able to reach the load. A call over the
+    address anywhere it can reach the load kills the tracking: the callee may
+    have written the slot.
+  - The boundary these two leave alone: a load after a capture names nothing
+    (the callee may have replaced the slot), a load on a path with no store
+    before it names nothing (uninitialised), and the hand-off through a
+    captured call needs `--escape-on-call` exactly like the direct-argument
+    escape. The hand-off through a store into memory that outlives the frame
+    needs no flag — that is the pre-existing rule for direct stores.
+- The plan's minimal version (contents-escape only, reloads untracked)
+clears nothing by itself, not even its own clang-compiled probe: the C NULL
+guard right after the assignment reads the slot *before* the capturing call,
+and that read alone keeps the NULL edge from clearing anything. The reload
+tracking above is load-bearing, not a follow-on.
+- The real `rt6_insert_exception` (`net/ipv6/route.c`): its two E0007s are
+  the `kzalloc_objs` bucket. The slot first receives the old bucket read
+  from `nh->rt6i_exception_bucket` (possibly NULL), then the freshly
+  allocated one, and the hand-off is `rcu_assign_pointer` — the `ptrtoint`/
+  `inttoptr` round trip, a reload of the slot, and a store into the field of
+  the external `nh`. The multi-valued last-store rule lets the reload name
+  the allocation; the pre-existing store-into-external escape does the rest.
+  The capture rules do not fire there at all — opt's `function-attrs` marks
+  the internal `__rt6_find_exception_spinlock` `captures(none)` — so the
+  plan's model of the row (a captured slot) was wrong; the fix reaches it
+  anyway. Both rows clear: 14 → 12 E0007 on the compiled file, the remaining
+  12 all in `rt6_probe` (a different shape).
+- Netlink scan, honest reading: **0 marginal rows** — the K1-tip build and
+  this branch produce byte-identical reports (3200 findings, 129 E0007,
+  833 W0001). The netlink queue's captured-slot rows were already cleared
+  by the K1 lift; the shapes this item fixes live in the ipv6 and iproute2
+  surfaces. The 129-vs-127 footnote above is a rules drift in the xtcp2
+  working tree, not a checker change.
+- iproute2 scan: 49 → 48 E0007, the diff exactly one row —
+  `em_ipset.c:182 parse_dirs()`, the textbook minimal shape: `saved =
+  strdup(...)` stored once into the `tmp` slot, `strsep(&tmp, ...)` may
+  capture it, `free(saved)` on every path. Everything else byte-identical
+  (167 E0008, 1 W0001).
+- Both selftests pass (kernel 10 rows, iproute2 12 rows, no failures);
+`nix flake check` green. Fixtures: `captured-slot.ll` (12 functions: the
+  capture positives and the after-capture, before-store, ambiguous-slot,
+  nocapture and intervening-store negatives), `clang-captured-slot.ll` (the
+  compiled probe), table-pinned under default and `escape_on_call` options.
 
 ### 2026-12-22 — K1 scan-measured on the netlink surface
 

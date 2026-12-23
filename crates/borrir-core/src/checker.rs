@@ -670,6 +670,9 @@ struct Analysis<'a> {
     /// Registers loaded from a heap field that a callee may have changed, each with the
     /// register this function stored there; see `build`.
     maybe_replaced: HashMap<String, String>,
+    /// The one pointer a stack slot ever holds, even when the slot's address travels to a
+    /// callee; see `build`.
+    slot_contents: HashMap<&'a str, &'a str>,
     /// Predecessor block indices of each block.
     preds: Vec<Vec<usize>>,
     live_after: Vec<Vec<HashSet<String>>>,
@@ -884,34 +887,158 @@ impl<'a> Analysis<'a> {
                 *entry = None;
             }
         }
-        let followed_slots: HashMap<&str, &str> = unique_slot_value
-            .into_iter()
-            .filter(|(slot, _)| {
-                roots.get(*slot).map(|ri| ri.kind) == Some(RootKind::StackAlloca)
-                    && !passed_on.contains(slot)
-            })
-            .filter_map(|(slot, val)| Some((slot, val?)))
-            .collect();
 
-        // Both lossless round trips and loads from followed slots preserve
-        // the identity of the source register, including its incoming phi edge.
-        let mut copies: HashMap<&str, &str> = HashMap::new();
+        // The plain-pointer stack slots (`alloca ptr`). Every write to one — a store of
+        // any type through the slot or through a `getelementptr` of it — names the same
+        // field, so a load of one names the pointer this function last stored. A store
+        // through a `getelementptr` of a slot, or a non-pointer store into one, is a write
+        // the slot's direct pointer stores do not model, so a slot with either is left
+        // alone.
+        let mut ptr_slots: HashSet<&str> = HashSet::new();
         for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
-            let Some(res) = inst.result.as_deref() else {
+            if let (Some(res), InstKind::Alloca { ty }) = (&inst.result, &inst.kind)
+                && ty == "ptr"
+            {
+                ptr_slots.insert(res.as_str());
+            }
+        }
+        let mut opaque_slot_writes: HashSet<&str> = HashSet::new();
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let InstKind::Store {
+                ptr, val_is_ptr, ..
+            } = &inst.kind
+            else {
                 continue;
             };
-            let source = match &inst.kind {
-                InstKind::Load {
-                    ptr,
-                    loads_ptr: true,
-                } => followed_slots.get(ptr.as_str()).copied(),
-                InstKind::IntToPtr {
-                    copy_of: Some(p), ..
-                } => Some(p.as_str()),
-                _ => None,
-            };
-            if let Some(src) = source {
-                copies.insert(res, src);
+            if ptr_slots.contains(ptr.as_str()) {
+                if !val_is_ptr {
+                    opaque_slot_writes.insert(ptr.as_str());
+                }
+            } else if let Some(p) = prov.get(ptr.as_str()) {
+                for r in &p.roots {
+                    if ptr_slots.contains(r.as_str()) {
+                        opaque_slot_writes.insert(r.as_str());
+                    }
+                }
+            }
+        }
+
+        // The one pointer such a slot holds, even when the slot's address leaves the
+        // function: `fill(&p)` may keep, free, or replace what `p` holds. `followed_slots`
+        // below leaves those slots out (a callee can write one behind the checker's
+        // back), so a reload after the call names no root; the stored value names what
+        // this function last put there.
+        let mut slot_contents: HashMap<&str, &str> = HashMap::new();
+        let mut followed_slots: HashMap<&str, &str> = HashMap::new();
+        for (slot, val) in unique_slot_value.into_iter() {
+            let Some(v) = val else { continue };
+            if ptr_slots.contains(slot) && !opaque_slot_writes.contains(slot) {
+                slot_contents.insert(slot, v);
+            }
+            if roots.get(slot).map(|ri| ri.kind) == Some(RootKind::StackAlloca)
+                && !passed_on.contains(slot)
+            {
+                followed_slots.insert(slot, v);
+            }
+        }
+
+        // Where each such slot is stored (which pointer, where), and where a call
+        // takes its address (directly or through a `getelementptr`): a call that may
+        // write the slot invalidates the loads after it. Lifetime markers and debug
+        // intrinsics take a slot's address without reading or writing the pointer
+        // stored in it.
+        let clean_slots: HashSet<&str> =
+            ptr_slots.difference(&opaque_slot_writes).copied().collect();
+        let mut slot_store_pos: HashMap<&str, Vec<(&str, usize, usize)>> = HashMap::new();
+        let mut slot_call_pos: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for (ii, inst) in blk.instructions.iter().enumerate() {
+                match &inst.kind {
+                    InstKind::Store {
+                        ptr,
+                        val,
+                        val_is_ptr: true,
+                        ..
+                    } => {
+                        if clean_slots.contains(ptr.as_str()) {
+                            slot_store_pos.entry(ptr.as_str()).or_default().push((
+                                val.as_str(),
+                                bi,
+                                ii,
+                            ));
+                        }
+                    }
+                    InstKind::Call { callee, args, .. }
+                        if !SLOT_NEUTRAL_INTRINSIC_PREFIXES
+                            .iter()
+                            .any(|p| callee.starts_with(p)) =>
+                    {
+                        for arg in args {
+                            if !arg.is_ptr {
+                                continue;
+                            }
+                            if clean_slots.contains(arg.value.as_str()) {
+                                slot_call_pos
+                                    .entry(arg.value.as_str())
+                                    .or_default()
+                                    .push((bi, ii));
+                            } else {
+                                // A `getelementptr` of the slot: walk the
+                                // gep/bitcast chain to the slot it addresses.
+                                let mut base = arg.value.as_str();
+                                for _ in 0..=derived_from.len() {
+                                    if clean_slots.contains(base) {
+                                        slot_call_pos.entry(base).or_default().push((bi, ii));
+                                        break;
+                                    }
+                                    match derived_from.get(base) {
+                                        Some(b) => base = b,
+                                        None => break,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Both lossless round trips and loads from followed slots preserve
+        // the identity of the source register, including its incoming phi edge. A load of
+        // a slot whose address reaches a callee also names the stored pointer while no
+        // callee can have written the slot yet: the C null guard right after the
+        // assignment (`if (!p) return -1;`) reads the slot before the callee ever sees
+        // it, so its test can clear the allocation the same way a direct test does.
+        let mut copies: HashMap<&str, &str> = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for (ii, inst) in blk.instructions.iter().enumerate() {
+                let Some(res) = inst.result.as_deref() else {
+                    continue;
+                };
+                let source = match &inst.kind {
+                    InstKind::Load {
+                        ptr,
+                        loads_ptr: true,
+                    } => followed_slots.get(ptr.as_str()).copied().or_else(|| {
+                        slot_load_names_last_store(
+                            ptr,
+                            bi,
+                            ii,
+                            &slot_store_pos,
+                            &slot_call_pos,
+                            &slot_contents,
+                            &succs,
+                        )
+                    }),
+                    InstKind::IntToPtr {
+                        copy_of: Some(p), ..
+                    } => Some(p.as_str()),
+                    _ => None,
+                };
+                if let Some(src) = source {
+                    copies.insert(res, src);
+                }
             }
         }
 
@@ -1210,6 +1337,7 @@ impl<'a> Analysis<'a> {
                 prov: &prov,
                 roots: &roots,
                 maybe_replaced: &maybe_replaced,
+                slot_contents: &slot_contents,
                 realloc_links: &realloc_links,
                 callees,
                 opts,
@@ -1273,6 +1401,7 @@ impl<'a> Analysis<'a> {
             realloc_links,
             flag_guards,
             maybe_replaced,
+            slot_contents,
             preds,
             live_after,
             init_state,
@@ -1290,6 +1419,7 @@ impl<'a> Analysis<'a> {
             prov: &self.prov,
             roots: &self.roots,
             maybe_replaced: &self.maybe_replaced,
+            slot_contents: &self.slot_contents,
             realloc_links: &self.realloc_links,
             callees: self.callees,
             opts,
@@ -1863,6 +1993,7 @@ struct Transfer<'a> {
     prov: &'a HashMap<String, Provenance>,
     roots: &'a BTreeMap<String, RootInfo>,
     maybe_replaced: &'a HashMap<String, String>,
+    slot_contents: &'a HashMap<&'a str, &'a str>,
     realloc_links: &'a HashMap<String, String>,
     callees: &'a HashMap<String, CalleeSummary>,
     opts: &'a CheckOptions,
@@ -1946,6 +2077,16 @@ impl Transfer<'_> {
                             // caller asked for that reading of a capturing call.
                             if self.opts.escape_on_call && site.may_capture(idx, arg) {
                                 self.escape(&arg.value, false, state);
+                                // The address can be a stack slot this function stored a
+                                // pointer in: a callee that may keep the slot's address may
+                                // keep, free, or replace what the slot holds, so that
+                                // pointer goes with the slot. Only the one pointer a slot
+                                // ever holds is named this way; a slot that held several is
+                                // not one value, and a slot freed before the hand-off has
+                                // nothing left to hand over.
+                                if let Some(stored) = self.slot_contents.get(arg.value.as_str()) {
+                                    self.escape(stored, true, state);
+                                }
                             }
                             continue;
                         }
@@ -3202,6 +3343,142 @@ fn blocks_reachable_avoiding(start: usize, avoid: usize, succs: &[Vec<usize>]) -
         }
     }
     seen
+}
+
+/// The blocks reachable from `start` without passing any of `avoid`: a path through
+/// one of them runs whatever that block computes, so only the blocks on the far side of
+/// all of them are what this returns. `start` itself is on every such path, so when it
+/// is one of `avoid` nothing is reachable that way.
+fn blocks_reachable_avoiding_set(
+    start: usize,
+    avoid: &HashSet<usize>,
+    succs: &[Vec<usize>],
+) -> HashSet<usize> {
+    if avoid.contains(&start) {
+        return HashSet::new();
+    }
+    let mut seen = HashSet::from([start]);
+    let mut work = vec![start];
+    while let Some(bi) = work.pop() {
+        for &si in &succs[bi] {
+            if !avoid.contains(&si) && seen.insert(si) {
+                work.push(si);
+            }
+        }
+    }
+    seen
+}
+
+/// What a load of a stack slot whose address may reach a callee names. The slot
+/// holds one pointer per path — the last one stored — so the load is an exact copy
+/// of that store's value while this function can still see the store:
+///
+/// * a store of the slot earlier in the same block, with no call over the
+///   slot's address between the two;
+/// * otherwise, for a slot with one stored pointer, a load whose every path
+///   passes a store of it and no call over the address can reach it;
+/// * otherwise, for a slot with several stored pointers, the one store block
+///   that every path to the load passes, when no other store can sit between
+///   it and the load on any path, and no call over the address can reach the
+///   load.
+///
+/// After a call over the address the slot may hold what the callee wrote, so the
+/// load names nothing. A refinement or a free through such a load lowers the
+/// named root's state, so "the last store" has to be exact on every path, not a
+/// guess over everything ever stored there.
+fn slot_load_names_last_store<'a>(
+    slot: &str,
+    bi: usize,
+    ii: usize,
+    stores: &HashMap<&'a str, Vec<(&'a str, usize, usize)>>,
+    calls: &HashMap<&'a str, Vec<(usize, usize)>>,
+    unique: &HashMap<&'a str, &'a str>,
+    succs: &[Vec<usize>],
+) -> Option<&'a str> {
+    let stored = stores.get(slot)?;
+    let called = calls.get(slot).map(|v| v.as_slice()).unwrap_or(&[]);
+    // The last store in this block before the load, with no call over the slot's
+    // address in between. A later store in the same block does not matter.
+    if let Some(&(val, _, si)) = stored
+        .iter()
+        .filter(|&&(_, sb, si)| sb == bi && si < ii)
+        .max_by_key(|&&(_, _, si)| si)
+        && !called
+            .iter()
+            .any(|&(cb, ci)| cb == bi && si < ci && ci < ii)
+    {
+        return Some(val);
+    }
+    // A call over the address in this block — even before the load — means the
+    // callee may have written the slot; nothing after it in the block names a
+    // store.
+    if called.iter().any(|&(cb, _)| cb == bi) {
+        return None;
+    }
+    let store_blocks: Vec<usize> = {
+        let mut bs: Vec<usize> = stored.iter().map(|&(_, b, _)| b).collect();
+        bs.sort_unstable();
+        bs.dedup();
+        bs
+    };
+    // One stored pointer: every path to the load passes a store of it, and no
+    // call over the address can reach the load.
+    if let Some(val) = unique.get(slot) {
+        let store_block_set: HashSet<usize> = store_blocks.iter().copied().collect();
+        let any_store_on_every_path =
+            !blocks_reachable_avoiding_set(0, &store_block_set, succs).contains(&bi);
+        let no_call_reaches = !called
+            .iter()
+            .any(|&(cb, _)| blocks_reachable_from(cb, succs).contains(&bi));
+        if any_store_on_every_path && no_call_reaches {
+            return Some(val);
+        }
+        return None;
+    }
+    // Several stored pointers. The store whose block every path to the load
+    // passes is the last one on each of those paths, unless another store can
+    // sit between that block and the load.
+    if called
+        .iter()
+        .any(|&(cb, _)| blocks_reachable_from(cb, succs).contains(&bi))
+    {
+        return None;
+    }
+    let mut dominating: Vec<usize> = Vec::new();
+    for &b in &store_blocks {
+        let avoid = HashSet::from([b]);
+        if !blocks_reachable_avoiding_set(0, &avoid, succs).contains(&bi) {
+            dominating.push(b);
+        }
+    }
+    // The one of those blocks the paths pass last: every other one reaches it.
+    let mut last = None;
+    for &d in &dominating {
+        if dominating
+            .iter()
+            .all(|&e| e == d || blocks_reachable_from(e, succs).contains(&d))
+        {
+            if last.is_some() {
+                return None;
+            }
+            last = Some(d);
+        }
+    }
+    let sb = last?;
+    // No other store can be the last one before this load: any store reachable
+    // from the last store's block whose block can reach the load's sits between
+    // the two on some path (a second pass through the load's block included).
+    if stored.iter().any(|&(_, b, _)| {
+        b != sb
+            && blocks_reachable_from(sb, succs).contains(&b)
+            && blocks_reachable_from(b, succs).contains(&bi)
+    }) {
+        return None;
+    }
+    stored
+        .iter()
+        .find(|&&(_, b, _)| b == sb)
+        .map(|&(val, _, _)| val)
 }
 
 /// Spelling of the null pointer constant as an instruction operand.
