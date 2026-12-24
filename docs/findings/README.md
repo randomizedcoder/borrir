@@ -73,13 +73,18 @@ read says "plausible" or when a posting is drafted.
 
 ## Findings recorded
 
-| finding                                                            | corpus                                      | status                                | where                                                                                                                                                                                                                             |
-| ------------------------------------------------------------------ | ------------------------------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mesh_path_move_to_queue()` drops frames it cannot move (BN1)      | kernel `net/` (borrir-net scan, 2026-12-22) | verified, drafted                     | [xtcp2: kernel-mesh-gate-queue-move-drops-frames.md](https://github.com/randomizedcoder/xtcp2/blob/main/docs/netlink/upstream/kernel-mesh-gate-queue-move-drops-frames.md), draft in `kernel-postings/3-mesh-gate-queue-requeue/` |
-| `x25_accept()` leaves through `out2` without freeing the skb (BN2) | kernel `net/` (borrir-net scan, 2026-12-22) | verified (looks unreachable), drafted | [xtcp2: kernel-x25-accept-skb-not-freed.md](https://github.com/randomizedcoder/xtcp2/blob/main/docs/netlink/upstream/kernel-x25-accept-skb-not-freed.md), draft in `kernel-postings/4-x25-accept-free-skb/`                       |
-| the leads below                                                    | all four corpora                            | `lead` / `family-FP`                  | [leads.md](leads.md)                                                                                                                                                                                                              |
+| finding                                                                      | corpus                                      | status                                              | where                                                                                                                                                                                                           |
+| ---------------------------------------------------------------------------- | ------------------------------------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mesh_path_move_to_queue()` drops frames it cannot move (BN1)                | kernel `net/` (borrir-net scan, 2026-12-22) | **posted** — RFC to linux-wireless 2026-12-23       | xtcp2 branch [`docs/mesh-rfc-sent`](https://github.com/randomizedcoder/xtcp2/blob/docs/mesh-rfc-sent/docs/netlink/upstream/kernel-mesh-gate-queue-move-drops-frames.md): the note, the VM evidence, the posting |
+| `x25_accept()` leaves through `out2` without freeing the skb (BN2)           | kernel `net/` (borrir-net scan, 2026-12-22) | **closed as not a bug, never sent** — analysis kept | xtcp2 branch [`docs/mesh-rfc-sent`](https://github.com/randomizedcoder/xtcp2/blob/docs/mesh-rfc-sent/docs/netlink/upstream/kernel-x25-accept-skb-not-freed.md)                                                  |
+| `netlink_dump` stores its frame extack into the heap callback (E0005 family) | kernel `net/`+`drivers/net/`                | family-FP (read) — note written                     | [kernel-netlink-dump-extack.md](kernel-netlink-dump-extack.md)                                                                                                                                                  |
+| ss/tc parser leaks: the partial filter tree on syntax error                  | iproute2                                    | **verified, reproduced** — posting candidate        | [iproute2-ssfilter-parse-leaks.md](iproute2-ssfilter-parse-leaks.md)                                                                                                                                            |
+| the leads below                                                              | all four corpora                            | `lead` / `family-FP`                                | [leads.md](leads.md)                                                                                                                                                                                            |
 
-The two verified findings came from a one-off scan of all of `net/`
-(1,451 files, borrIR `kernel-leak-shapes` at `0895840`, 2026-12-22) whose
-report was never preserved — the reason this record exists now, while the
-four current scans' reports are fresh.
+The two verified findings came from the all-of-`net/` scan (1,451 files,
+borrIR `kernel-leak-shapes` at `0895840`, 2026-12-22). Its report was not
+kept, but the scan is no longer lost work: xtcp2 branch `n3-adjudication`
+lands it as the `borrir-net` nix target (`nix/borrir/net.nix`) beside the
+net-leak VM harness (four kernels, kmemleak and failslab) that adjudicated
+BN1/BN2. That this record was written while the four current scans'
+reports were still fresh is the lesson the first scan paid for.

@@ -9,6 +9,15 @@ iproute2 corpus is pinned by its compile DB. Clang leads the PATH at 22.1.8
 for kernel corpora (the tree's `sockptr.h` needs
 `__builtin_infer_alloc_token`), 21.1.8 for iproute2.
 
+**The kernel corpora are two pins, not one** (corrected 2026-12-24, after a
+line-number discrepancy sent the reads to the wrong tree): the netlink
+canonical and `net/`+`drivers/net/` scans read net-next
+**`d61ae230f2f0` (v7.4-rc5)** — the inet-diag series' net-next pin, which
+is what the compile DB builds from — while NFS reads torvalds
+**`b6a9fa34ce41` (v7.4-rc4)**, the flake's `linux-src`. Files that differ
+between the two pins show it as a line-number shift (the E0005 in
+`netlink_dump` is `:2364` at the scan's pin, `:2358` at the NFS pin).
+
 All numbers below are at borrIR **`kernel-field-flag` `b026d0c`**
 (2026-12-24, post-K3) unless the row says otherwise. Every K-item in
 [docs/kernel-checker-plan.md](../kernel-checker-plan.md) re-measures the
@@ -24,7 +33,7 @@ records the state.
 | `net/` + `drivers/net/`                                              | 370                          | 32,468    | same DB as netlink canonical                                             | same                                                                      |
 | NFS (`fs/nfs`, `fs/nfsd`, `fs/nfs_common`, `fs/lockd`, `net/sunrpc`) | 170                          | 17,597    | `lyw6zll833ify8xjdn446568k0069s7y-xtcp2-linux-borrir-compile-db-nfs`     | 26 rows recovered from xtcp2 `92ee5a2da:nix/borrir/driver/rules/nfs.json` |
 | iproute2                                                             | 258 (236 checked, 22 failed) | 4,323     | `9xhaiy99v75f8jlibqqqvrlmbgklx599-iproute2-compile-db`                   | xtcp2 `nix/borrir/rules/iproute2.json`                                    |
-| all of `net/` (borrir-net, 2026-12-22)                               | 1,451                        | —         | not preserved                                                            | —                                                                         |
+| all of `net/` (borrir-net, 2026-12-22)                               | 1,451                        | —         | `nix/borrir/net.nix` on xtcp2 branch `n3-adjudication`                   | —                                                                         |
 
 Roots regexes (complete, `re.match` against the DB-relative path):
 

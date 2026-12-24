@@ -165,8 +165,13 @@ citations, one verdict.
 
 ## Sequencing, costs, and what this plan does not cover
 
-Order: **D1 → D3 → D2 → D4 → D5 → D6.** D1 is the strongest kernel lead
-and mostly done (the anchors above); D3 decides 67 rows with a cheap
+Order: **D1 → D3 → D2 → D4 → D5 → D6.** Progress 2026-12-24: **D1 done** —
+[kernel-netlink-dump-extack.md](kernel-netlink-dump-extack.md) closes it
+family-FP with the family read across `net/` (the lore section lands with
+the netdev NNTP walk); **D3 done** —
+[iproute2-ssfilter-parse-leaks.md](iproute2-ssfilter-parse-leaks.md)
+verifies a real leak (ss per-run, tc linearly in batch) and opens the
+posting question. D2 next. D3 decides 67 rows with a cheap
 userspace test; D2 is now mechanical (the db hunt is done) and the
 user-named next; D4–D6 are read-and-close work. Every item updates
 [leads.md](leads.md) and [scans.md](scans.md) in the same session as its
