@@ -26,8 +26,8 @@ family's formal slot.
 | `fs/lockd/clntproc.c:123` E0002 — use after free                                                                                                               | `nlmclnt_find_lockowner` | **family-FP (IR-confirmed)**                   | [kernel-lockd-double-lookup.md](kernel-lockd-double-lookup.md): the either-or move — `res` (`%.0191`) names root `%137` only on the takeover edge, `new` (`%.0190`) only on the orphan edges, `new = NULL` is the revoking store. Correlated phi pair at one merge; the K-item's second witness after the rxq swap. |
 | `fs/lockd/svclock.c:369` E0002                                                                                                                                 | `nlmsvc_find_lockowner`  | **family-FP (IR-confirmed)**                   | Same note; the server twin reproduces line-for-line (`%.0189`/`%.0188`, `.ll:1149-1154`).                                                                                                                                                                                                                           |
 | `fs/nfs/inode.c:1184` E0002                                                                                                                                    | `nfs_get_lock_context`   | **family-FP (IR-confirmed)**                   | Same note, plus the `ERR_PTR(-EBADF)` arm (`inttoptr -9`, `.ll:8063`) — still edge-disjoint. `%.0168` is a phi, not the root.                                                                                                                                                                                       |
-| `fs/nfs/nfs4file.c:184` E0002 + :181 E0008                                                                                                                     | `__nfs4_copy_file_range` | family (merge)                                 | "Possible double free across CFG merge" — the error unwind frees the copy state on disjoint paths. One confirming read owed.                                                                                                                                                                                        |
-| `fs/nfsd/nfs4xdr.c:3020-3021` E0002 + E0008 ×2                                                                                                                 | `nfsd4_encode_pathname4` | family (merge)                                 | Same merge claim on the path-component scratch buffers; the encode loop's unwinds. One confirming read owed.                                                                                                                                                                                                        |
+| `fs/nfs/nfs4file.c:184` E0002 + :181 E0008 + :189 E0007 ×2                                                                                                     | `__nfs4_copy_file_range` | **family-FP (IR-confirmed), loop-join**        | [kernel-nfs-retry-loops.md](kernel-nfs-retry-loops.md): the retry loop carries the freed `cn_resp` (and stale `nss`/`cnrs` GEPs) through the head; the re-guard is an opaque same-args predicate. Sub-shape 2 — a corpus-flag decision, not a rule.                                                                 |
+| `fs/nfsd/nfs4xdr.c:3020-3021` E0002 + E0008 ×2                                                                                                                 | `nfsd4_encode_pathname4` | **family-FP (IR-confirmed), loop-join**        | Same note: the krealloc growth edge frees the old root and replaces the variable on the same edge; the head phi `%.0` mixes them across iterations. Sub-shape 1 — "reassignment retires the stale flow"; K-item material, adjacent to PR #3's failed-realloc work.                                                  |
 | NFS E0005 non-list rows (8 sites: `nfs3_proc_symlink`, `_nfs42_proc_fallocate` ×2, `_nfs42_proc_clone` ×2, `_nfs4_proc_symlink`, `rpcb_register_call`, `nfsd`) | —                        | family (sync-RPC args), one read per site owed | Stack args stored into the request struct handed to synchronous `rpc_call`-family helpers. Sampled safe; each site gets the confirming read.                                                                                                                                                                        |
 | NFS E0007 ×211, concentrations `nfs4proc.c` 33, `cache.c` 14, `svcauth_gss.c` 14, `auth_gss.c` 14, `xprtrdma/verbs.c` 12, `sched.c` 10                         | —                        | family (async + refcount), read-owed           | The NFS plan's stated expectation: async lifetimes at a higher rate than netlink. The `rsi_free()`/`free_svc_cred()` same-module hop (K2c's decision) is in here.                                                                                                                                                   |
 
@@ -47,12 +47,7 @@ Superseded for the net-corpus rows by [net-dig-plan.md](net-dig-plan.md),
 which the user ordered (`netlink_dump`, `arpd`, the iproute2 leads); the
 order below is the findings record's own priority for everything else.
 
-1. `nfs_get_lock_context` and the NFS sync-RPC sites — one read each
-   (`nfs_get_lock_context` itself is now IR-confirmed; its note's queue
-   debt is the sync-RPC E0005 sites).
-2. The NFS merge pair: `__nfs4_copy_file_range` (`nfs4file.c:184` +
-   `:181` E0008) and `nfsd4_encode_pathname4` (`nfs4xdr.c:3020-3021`) —
-   one confirming read each.
+1. The NFS sync-RPC E0005 sites (8) — one read each.
 
 Done from the earlier list (2026-12-24): `netdev_rx_queue_reconfig`
 ([kernel-netdev-rxq-reconfig.md](kernel-netdev-rxq-reconfig.md), the
@@ -62,4 +57,9 @@ swap phi-pair), the bison family's honest look
 ([kernel-netlink-dump-extack.md](kernel-netlink-dump-extack.md)), and
 the lockd/nfs double-lookup trio
 ([kernel-lockd-double-lookup.md](kernel-lockd-double-lookup.md) — the
-either-or move; the K-item now has two IR-confirmed witnesses).
+either-or move; the K-item now has two IR-confirmed witnesses), and
+the NFS retry-loop pair
+([kernel-nfs-retry-loops.md](kernel-nfs-retry-loops.md) — the
+loop-join family, iteration-indexed, distinct from the partition
+pair; only the realloc sub-shape is K-item material, the
+opaque-re-guard sub-shape is a corpus-flag decision).
