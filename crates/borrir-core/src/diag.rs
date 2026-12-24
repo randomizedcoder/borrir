@@ -8,6 +8,10 @@ use crate::ast::Span;
 pub enum Severity {
     Error,
     Warning,
+    /// Informational: the finding's code and span stay in the report (the `by-check` keys), but
+    /// it does not count as a warning. W0001 demotes to this when the synthesized pointer is
+    /// never used for a memory access in the function.
+    Note,
 }
 
 impl Severity {
@@ -15,6 +19,7 @@ impl Severity {
         match self {
             Severity::Error => "error",
             Severity::Warning => "warning",
+            Severity::Note => "note",
         }
     }
 }
@@ -111,6 +116,13 @@ impl CheckResult {
             .count()
     }
 
+    pub fn note_count(&self) -> usize {
+        self.diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Note)
+            .count()
+    }
+
     pub fn is_ok(&self) -> bool {
         self.error_count() == 0
     }
@@ -135,6 +147,8 @@ pub fn render_text(result: &CheckResult, color: bool) -> String {
         let sev_color = match diag.severity {
             Severity::Error => red,
             Severity::Warning => yellow,
+            // A note carries no alarm color: it is in the report for the record.
+            Severity::Note => "",
         };
         out.push_str(&format!(
             "{sev_color}{}[{}]{reset}{bold}: {}{reset}\n",
@@ -218,9 +232,15 @@ pub fn render_text(result: &CheckResult, color: bool) -> String {
         ));
     } else {
         out.push_str(&format!(
-            "borrIR: {} error(s), {} warning(s) in {}\n",
+            "borrIR: {} error(s), {} warning(s){} in {}\n",
             result.error_count(),
             result.warning_count(),
+            // Notes ride along only when there are any, so a clean run's summary is unchanged.
+            if result.note_count() > 0 {
+                format!(", {} note(s)", result.note_count())
+            } else {
+                String::new()
+            },
             result.file
         ));
     }
@@ -470,6 +490,7 @@ pub fn render_json(result: &CheckResult) -> String {
     json.number("instructions_checked", result.instructions_checked);
     json.number("error_count", result.error_count());
     json.number("warning_count", result.warning_count());
+    json.number("note_count", result.note_count());
     json.string("text", &render_text(result, false));
     json.string("dot", &render_dot(result));
 

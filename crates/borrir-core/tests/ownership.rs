@@ -1,4 +1,4 @@
-use borrir_core::{CheckOptions, CheckResult, check_ir};
+use borrir_core::{CheckOptions, CheckResult, Severity, check_ir};
 
 /// Check every diagnostic, including its function, so clean controls stay clean.
 fn check_fixture(ir: &str, expected: &[(&str, &str)]) -> CheckResult {
@@ -256,4 +256,88 @@ fn captured_slot_load_names_stored_pointer() {
         },
         &[],
     );
+}
+
+fn w0001_rows() -> Vec<(&'static str, &'static str)> {
+    [
+        "@returned",
+        "@stored_value",
+        "@loaded",
+        "@stored",
+        "@freed",
+        "@copied",
+        "@through_phi",
+        "@through_select",
+        "@through_gep",
+        "@chain",
+    ]
+    .iter()
+    .map(|f| (*f, "W0001"))
+    .collect()
+}
+
+#[test]
+fn w0001_deref_gate() {
+    // K4: W0001 is a note unless the synthesized pointer is used for a memory access in the
+    // function — a load/store through it, a memcpy/memmove/memset through it, a freed/moved
+    // argument, or any of those reached through a phi/select/gep/integer chain.
+    let ir = include_str!("ir/w0001-deref.ll");
+    let notes = ["@returned", "@stored_value"];
+    let warnings = [
+        "@loaded",
+        "@stored",
+        "@freed",
+        "@copied",
+        "@through_phi",
+        "@through_select",
+        "@through_gep",
+        "@chain",
+    ];
+
+    let result = check_fixture(ir, &w0001_rows());
+    for diag in &result.diagnostics {
+        if diag.code != "W0001" {
+            continue;
+        }
+        let expected = if notes.contains(&diag.function.as_str()) {
+            Severity::Note
+        } else if warnings.contains(&diag.function.as_str()) {
+            Severity::Warning
+        } else {
+            panic!("unexpected W0001 in {}", diag.function);
+        };
+        assert_eq!(diag.severity, expected, "{}: {:?}", diag.function, diag);
+    }
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "W0001")
+            .count(),
+        notes.len() + warnings.len(),
+        "every fixture function reports exactly one W0001"
+    );
+    assert_eq!(result.warning_count(), warnings.len());
+    assert_eq!(result.note_count(), notes.len());
+
+    // `deny_warnings` escalates a warning, never a note.
+    let denied = check_fixture_opts(
+        ir,
+        &CheckOptions {
+            deny_warnings: true,
+            ..CheckOptions::default()
+        },
+        &w0001_rows(),
+    );
+    for diag in &denied.diagnostics {
+        if diag.code != "W0001" {
+            continue;
+        }
+        let expected = if notes.contains(&diag.function.as_str()) {
+            Severity::Note
+        } else {
+            Severity::Error
+        };
+        assert_eq!(diag.severity, expected, "{}", diag.function);
+    }
 }

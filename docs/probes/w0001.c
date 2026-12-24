@@ -34,3 +34,11 @@ void *tag(void *p)
 {
     return (void *)((unsigned long)p | 1UL);
 }
+
+/* The negative: the synthesized pointer is loaded through, so its
+ * W0001 stays a warning — the gate's job is to keep this one. */
+long loaded_through(unsigned long p)
+{
+    long *q = (long *)(p + 0xffff888000000000UL);
+    return *q;
+}

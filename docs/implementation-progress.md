@@ -17,9 +17,9 @@ with a reason.
 | S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo        | —                      | —   | first item; enables the rest                           |
 | K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review   | `kernel-err-bands`     | #4  | PR open; netlink scan measured, see 2026-12-22 log     |
 | K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review   | `kernel-slot-handoff`  | #5  | PR open; see 2026-12-23 log                            |
-| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review   | `kernel-frees-through` | #6  | PR open; see 2026-12-23 log                                           |
+| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review   | `kernel-frees-through` | #6  | PR open; see 2026-12-23 log                            |
 | K2c  | same-module frees hop (`destroy` → inner free)                | todo        | —                      | —   | decide after K2b; may stay a harness-rules concern     |
-| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-progress | `kernel-field-flag`    | —   | fix + tests on the branch; see 2026-12-24 log                         |
+| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-progress | `kernel-field-flag`    | —   | fix + tests on the branch; see 2026-12-24 log          |
 | K4   | W0001 only when the synthesized pointer is dereferenced       | reproduced  | —                      | —   | probe `w0001.c`; 4 warnings, none dereferenced         |
 | K5   | E0005 families (setup-object, list backlink)                  | todo        | —                      | —   | collect fresh reproducers first                        |
 | K6   | E0003/E0004/E0006 aggregate idioms                            | todo        | —                      | —   | reconcile against `feat/c-ownership-refinements` first |
@@ -45,7 +45,7 @@ pipeline (`clang -O0 -Xclang -disable-O0-optnone -gline-tables-only` →
 | `shapes.c` `uaf_via_container_of`            | control | E0002 ×2 (correct)            | unchanged — must stay found        |
 | `shapes.c` `reload_null_test`                | K2a     | **E0007 (false)**             | clean since `kernel-slot-handoff`  |
 | `slot.c` `f`                                 | K2b     | **E0007 (false)**             | clean since `kernel-frees-through` |
-| `guard.c` `register_thing`                   | K3      | **E0007 (false)**             | clean since `kernel-field-flag` |
+| `guard.c` `register_thing`                   | K3      | **E0007 (false)**             | clean since `kernel-field-flag`    |
 | `iserr.c` `f`                                | K1      | **E0007 (false)** at 34b4b7b  | clean since `kernel-err-bands`     |
 | `w0001.c` `err_ptr`/`untag`/`ptv`/`tag`      | K4      | W0001 ×4                      | note-severity W0001                |
 | `w0001.c` `ret_const_err`                    | control | silent (constant `inttoptr`)  | unchanged                          |
@@ -106,6 +106,51 @@ K2b branch: 1740 findings, 211 E0007, 1041 W0001 — byte-identical before and
 after K2b.
 
 ## Work log
+
+### 2026-12-24 — K4 implemented on `kernel-w0001-deref`
+
+- W0001 stays a warning only where the synthesized pointer is used for a
+  memory access in the function; everything else demotes to `Severity::Note`
+  (the first user of the new variant). Same code, same span, so the harness's
+  `by-check.txt` keys and the selftest's code comparison cannot move — only
+  the review queue shrinks. The gate is `memory_access_values()`: seeded with
+  every load/store pointer, every call argument the `CallSite` table says is
+  freed or moved, and the aggregate-copy intrinsics (`memcpy`/`memmove` dest
+  _and_ src, `memset` dest — C's `*a = *b` and `memset(a, ...)`, which a
+  strict load/store reading would wrongly demote), then closed backwards
+  through the value-preserving producers: `phi`, `select`, `getelementptr`,
+  bit casts, the `ptrtoint`/`inttoptr` round trip, and — conservatively —
+  every operand of an unmodelled instruction, so `inttoptr; add; inttoptr;
+load` chains keep their warning. Over-approximation keeps warnings; that is
+  the safe direction.
+- `deny_warnings` escalates a real warning, never a note: a demoted row is
+  informational and cannot fail a build.
+- Measured, honestly, against a `kernel-field-flag` `b026d0c` baseline build
+  (same DBs, rules, PATH per scan): the **non-W0001 rows are byte-identical on
+  all four scans**. W0001 splits: `net/` + `drivers/net/` 972 → **310 warnings
+  - 707 notes**; netlink canonical 833 → **286 + 589**; NFS 1041 → **459 +
+    604**; iproute2 1 → **1 + 0** (its only W0001, `em_meta.c` `dump_value`,
+    genuinely loads through the synthesized pointer). Spot-checks of the
+    survivors agree with the gate: `dst_metric_raw` (`include/net/dst.h:170`,
+    `return p[metric-1]`) and `in_x32_syscall` both load through theirs.
+- One harness arithmetic to know when reading `by-check.txt`: the driver
+  keys rows by file:line:col:severity:message, so the 45 net-broad positions
+  that hold both a kept and a demoted `inttoptr` (the two-arm allocators'
+  inline paths again) split one deduplicated warning row into a warning row
+  plus a note row — 972 keys become 1017. Nothing new is reported: 0 base keys
+  lost, 0 new warning keys, all 972 accounted for as kept or demoted.
+- Fixtures: `tests/ir/w0001-deref.ll` (10 functions — the four never-deref'd
+  shapes as notes, and the seven dereference ways: load, store, `free`,
+  memcpy, phi, select, gep, integer chain) and `w0001_deref_gate`, which pins
+  severities both ways and the `deny_warnings` behavior. The probe
+  `docs/probes/w0001.c` gained the negative (`loaded_through`) and verifies
+  through the documented pipeline: 4 notes + 1 warning. xtcp2's kernel fixture
+  gained both rows (12 now, still all PASS; iproute2's 12 unchanged — its
+  selftest is code-keyed, so the severity split is borrir's own suite's
+  job). 60 tests; `nix fmt`, `nix flake check` green; the probe matrix's
+  clang-21 note gained a wrinkle: `shapes.c` compiles under 21.1.8 but not
+  22.1.8 (a prototype-scoped `struct obj` tag became a default error), so
+  the README's version line is now load-bearing, not a record.
 
 ### 2026-12-24 — K3 implemented on `kernel-field-flag`
 
