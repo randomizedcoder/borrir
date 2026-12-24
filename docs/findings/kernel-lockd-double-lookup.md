@@ -92,6 +92,19 @@ a common merge block, whose maps for a root `R` are **edge-disjoint**
 through the merge uses and frees `R` together. The per-slot may-set
 join cannot see a property of two phis at once; that is the item.
 
+## Erratum (2026-12-24, from the dev.c read)
+
+The parenthetical above — "the fallback arm `%139 = __kmalloc_noprof`
+(`.ll:3328`) is unmodeled by the rules (no ownership claim, no
+report)" — is **wrong in mechanism**. Both arms carry clang's
+`noalias` (the kernel's `__malloc` attribute) and borrIR reads
+`noalias` returns as owned allocations, so both `%137` and `%139` are
+roots; the E0002 simply reports one root (`%137`) for the use site.
+The partition claim is unaffected — both arms feed the same phi
+`%.0187`, so the edge-disjointness holds for either root, exactly as
+the caveat below anticipated. See
+[kernel-net-dev-rows.md](kernel-net-dev-rows.md) for the mechanism.
+
 ## What I may have wrong
 
 - Edge-disjointness is verified here at the three merge points I read,
