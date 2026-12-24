@@ -84,7 +84,16 @@ not close them.
 - The ASan builds are of the local checkout (`ee771593`), one commit
   past the DB pin; the parser sources are identical between them, and the
   upstream `origin/main` check covers the "already fixed" question.
-- A lore search for prior reports of these leaks has not been run (the
-  git history check covers fixes in-tree; a mailing-list-only report
-  without a fix would be missed — the same gap the x25 note's NNTP
-  search closed for BN2).
+- A lore search now covers the report question (2026-12-24): the netdev
+  walk of [kernel-netlink-dump-extack.md](kernel-netlink-dump-extack.md)
+  (400,000 articles, 2023-03 → 2026-12) included `ssfilter|ematch` in
+  its subject regex, and all 1,021 hits were fetched and grepped. The
+  only prior-report candidate is the 2024 `get_ematch_kind()` dlopen
+  descriptor leak (a different leak, same file); nobody has reported
+  the parse-tree leak. The finding is novel at `origin/main`.
+
+Erratum for the record's history: commit `cc36ee8`'s message is wrong —
+it carries the D1 lore-section draft (the net-sysfs edit of that
+session failed and the commit swept the staged draft); the net-sysfs
+RPS hand-off edit is `c4798a2`. The record is append-only; this line
+is the correction.
