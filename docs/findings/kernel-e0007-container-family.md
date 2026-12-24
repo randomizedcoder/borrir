@@ -80,14 +80,20 @@ Two halves, both needed to clear a row:
    (`FieldValues` keyed on root+path, immune to per-statement
    re-materialization of the gep). This registers the null test
    (clears the ENOMEM view).
-2. **The free path is blocked by a true callee**: `proc_dostring(&tbl,
-   …)` takes the struct address, so the sound slot invalidation
-   (`slot_call_pos` over the alloca, today only walked for
-   `alloca ptr` at `checker.rs:1096-1109`) clobbers `tbl.data` between
-   the store and the `kfree` load. Clearing the freed view needs a
-   rules fact: **proc_do* sysctl handlers read `table->data` and never
-   replace it** (`include/linux/sysctl.h`; `kernel/sysctl.c`).
-   Upstream-gated like the existing named-callee rules.
+2. ~~The free path needs a proc_do* rules fact~~ **Corrected — see
+   the errata below: no rules fact is needed.** The fill callee's
+   argument (`tcp_get_available_ulp(tbl.data, …)`, the load `%285`,
+   which sits *before* `proc_dostring`) escapes the roots once loads
+   name the field, so the freed view reports Escaped, not Live. What
+   makes that possible is a **position-aware** call guard — today both
+   `slot_load_names_last_store` guards reject any call over the
+   address sharing the load's block (same-block arm: `called.iter()
+   .any(|&(cb, _)| cb == bi)`) or reachable to the load's block,
+   regardless of order; in this shape every load and every call live
+   in the same block `%283`, so all of them are blocked. The sound
+   refinement: a call blocks a load only when it can execute before
+   it — same block only at an earlier position (`ci < ii`),
+   cross-block unchanged.
 
 `tcp_get_available_ulp(tbl.data, …)` is *not* over the address (it
 takes the loaded buffer pointer), so it does not block once the
@@ -105,6 +111,23 @@ machinery keys on fields.
 4. Mechanisms 7, 5, 3, 6 — container-teardown, DEBUG_LIST guard,
    loop-backedge null test, tagged fields; each bounded and witnessed.
 5. Mechanism 2 — stays the deferred either-or K-item.
+
+## Errata (2026-12-24, same day, before any PR)
+
+The "both halves" claim above over-stated the second half. The free
+path does **not** need a proc_do* rules fact: the fill callee's
+argument (`tcp_get_available_ulp(ptr %285, …)` in block `%283`, which
+runs *before* `proc_dostring`) escapes the roots as soon as field
+loads name the stored phi, so the freed view reports Escaped rather
+than Live. The reason today's loads name nothing is not only the
+missing field identity — the call guards reject any call sharing the
+load's block regardless of order, and in this shape every load and
+call shares block `%283`. The fix is the field-slot identity plus a
+position-aware same-block guard (`ci < ii`); no named-callee
+knowledge anywhere. Expected clear: available_ulp, both
+congestion_control functions (≈18 rows in sysctl_net_ipv4 if
+`proc_tcp_fastopen_key`'s 6 are the atomics shape), mptcp/ctrl 12,
+sysctl_net_core's share once read.
 
 ## What I may have wrong
 
