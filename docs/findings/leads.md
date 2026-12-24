@@ -47,8 +47,7 @@ Superseded for the net-corpus rows by [net-dig-plan.md](net-dig-plan.md),
 which the user ordered (`netlink_dump`, `arpd`, the iproute2 leads); the
 order below is the findings record's own priority for everything else.
 
-1. The E0007 concentrations by file: `net/sched/em_text.c` 6,
-   `cls_api.c` 6, `act_api.c` 6, `tcp_fastopen.c` 6, `igmp.c` 6.
+1. The E0007 concentrations by file: `tcp_fastopen.c` 6, `igmp.c` 6.
 
 Done from the earlier list (2026-12-24): `netdev_rx_queue_reconfig`
 ([kernel-netdev-rxq-reconfig.md](kernel-netdev-rxq-reconfig.md), the
@@ -73,4 +72,8 @@ and dev.c's eight
 ([kernel-net-dev-rows.md](kernel-net-dev-rows.md) — four publish
 variants of the same hand-off; the note also corrects the two-arms
 mechanism, noalias not rules, with errata appended to the lockd and
-retry-loop notes).
+retry-loop notes), and the net/sched trio
+([kernel-net-sched-rows.md](kernel-net-sched-rows.md) — em_text's
+integer-typed container field, cls_api's list_add, act_api's
+out-param container; the six-roots-per-statement arithmetic
+confirmed across files).
