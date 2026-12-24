@@ -33,8 +33,13 @@ sroa/mem2reg passes for SSA, and the two checker flags the kernel and
 iproute2 targets run with.
 
 Verified with clang 21.1.8 / opt 22.1.8 and `kernel-leak-shapes` at
-34b4b7b (PR 3) on 2026-12-22; see implementation-progress.md for what
-each probe produced and what it should produce.
+34b4b7b (PR 3) on 2026-12-22, re-verified with `kernel-w0001-deref` on
+2026-12-24; see implementation-progress.md for what each probe produced
+and what it should produce. **The clang version is load-bearing**:
+`shapes.c` compiles under 21.1.8 but not 22.1.8 (its `struct obj` is
+first named in a prototype, so the file-scope tag and the prototype tag
+are distinct types — 21.1.8 only warns, which `-w` hides, while 22.1.8
+makes the incompatible pointer an error).
 
 ## The files
 
@@ -44,7 +49,7 @@ each probe produced and what it should produce.
 | `slot.c`   | `destroy(&w)`: a frees-annotated argument names the slot that holds the allocation (false E0007)                                                                                                         |
 | `guard.c`  | `udp_tunnel_nic_register`: a guard re-read from memory, allocation under load 1, hand-off under load 3 (false E0007)                                                                                     |
 | `iserr.c`  | IS_ERR's `(unsigned long)p >= -4095` error band (false E0007)                                                                                                                                            |
-| `w0001.c`  | ERR_PTR, pointer tagging, address math: untracked pointers that are never dereferenced (W0001)                                                                                                           |
+| `w0001.c`  | ERR_PTR, pointer tagging, address math: untracked pointers that are never dereferenced (W0001), and the negative — one that is loaded through                                                            |
 | `retphi.c` | controls: returning an allocation through a phi, with an early return, stays clean                                                                                                                       |
 
 The rules for every file are combined in `rules.json`; `annotate()`

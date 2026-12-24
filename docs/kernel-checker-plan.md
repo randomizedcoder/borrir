@@ -197,6 +197,13 @@ at 34b4b7b and will drift; the function names are the anchors.
   moved argument of a call. Otherwise it is a note (same code, `Severity::Note`,
   so the harness's `by-check.txt` keys stay stable and the note still lands in
   `report.txt`).
+  _Implemented on `kernel-w0001-deref`; one amendment from the read:_ the
+  memory-access set also seeds the aggregate-copy intrinsics
+  (`llvm.memcpy`/`memmove` dest and src, `llvm.memset` dest) — C's
+  `*a = *b` lowers to those, so a strict load/store reading would wrongly
+  demote real dereferences. The closure runs backwards through the
+  value-preserving producers (`phi`/`select`/`gep`/casts/integer round
+  trips), over-approximating toward kept warnings.
 - **Evidence**: the old postfilter classified _every_ W0001 as informational
   ("inttoptr provenance note"), and W0001 is the single largest count in every
   scan (599 / 1041 / 550 rows after PR 3). The dereference gate is the sound

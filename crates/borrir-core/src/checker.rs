@@ -442,6 +442,115 @@ fn mark_int_round_trips<'a>(func: &'a Function, layout: &PointerLayout) -> Cow<'
     Cow::Owned(marked)
 }
 
+/// The SSA values a function uses for a memory access: every pointer a `load`/`store` goes
+/// through, every argument handed to a callee as owned/moved/freed, and the aggregate-copy
+/// intrinsics (`llvm.memcpy`/`llvm.memmove` — C's `*a = *b`; `llvm.memset` — `memset(a, ...)`),
+/// which are a function's loads and stores in call form.
+///
+/// W0001's gate (K4): an `inttoptr` result that reaches none of these cannot take part in an
+/// ownership finding — the synthesized pointer is only compared, stored or returned — so its
+/// warning is demoted to a note. The set is closed backwards through the value-preserving
+/// producers (`phi`, `select`, `getelementptr`, bit casts, the `ptrtoint`/`inttoptr` round
+/// trip, and — conservatively — every operand of an unmodelled instruction), so a synthesized
+/// pointer that flows into a dereference through any of them still counts as dereferenced.
+/// Over-approximation is the safe direction: it keeps a warning rather than silently demoting
+/// one.
+fn memory_access_values(
+    func: &Function,
+    callees: &HashMap<String, CalleeSummary>,
+    opts: &CheckOptions,
+) -> HashSet<String> {
+    /// Track the worklist through `seen`, so a register is queued exactly once.
+    fn seed(v: &str, seen: &mut HashSet<String>, work: &mut Vec<String>) {
+        if seen.insert(v.to_string()) {
+            work.push(v.to_string());
+        }
+    }
+
+    // The single definition of each SSA register, to walk a dereference back to its producers.
+    let producers: HashMap<&str, &Instruction> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| i.result.as_deref().map(|r| (r, i)))
+        .collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut work: Vec<String> = Vec::new();
+    for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+        match &inst.kind {
+            InstKind::Load { ptr, .. } => seed(ptr, &mut seen, &mut work),
+            InstKind::Store { ptr, .. } => seed(ptr, &mut seen, &mut work),
+            InstKind::Call {
+                callee,
+                args,
+                attrs,
+                ..
+            } => {
+                let site = CallSite::new(callee, callees, false, attrs, opts);
+                for (idx, arg) in args.iter().enumerate() {
+                    if matches!(site.effect(idx, arg), ArgEffect::Free | ArgEffect::Move)
+                        // `memcpy`/`memmove` store through the destination and load through the
+                        // source; `memset` stores through its destination.
+                        || ((callee.starts_with("@llvm.memcpy")
+                            || callee.starts_with("@llvm.memmove"))
+                            && idx <= 1)
+                        || (callee.starts_with("@llvm.memset") && idx == 0)
+                    {
+                        seed(&arg.value, &mut seen, &mut work);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Close the set over the producers of every member: a value counts as dereferenced when
+    // something derived from it is.
+    while let Some(v) = work.pop() {
+        let Some(&inst) = producers.get(v.as_str()) else {
+            continue; // A parameter or a global: no producer to walk.
+        };
+        let mut add = |x: &str| seed(x, &mut seen, &mut work);
+        match &inst.kind {
+            InstKind::Phi { incoming, .. } => {
+                for (value, _) in incoming {
+                    add(value);
+                }
+            }
+            // A select picks one of its arms, so both feed the result; the condition is an `i1`.
+            InstKind::Select {
+                true_val,
+                false_val,
+                ..
+            } => {
+                add(true_val);
+                add(false_val);
+            }
+            InstKind::GetElementPtr { base, .. } => add(base),
+            InstKind::BitCast { src, .. } => add(src),
+            // The `ptrtoint;...;inttoptr` chain: an integer that feeds a dereference points
+            // back at the pointer it came from.
+            InstKind::PtrToInt { src, .. } => add(src),
+            InstKind::IntToPtr { src, copy_of, .. } => {
+                add(src);
+                if let Some(p) = copy_of {
+                    add(p);
+                }
+            }
+            // Unmodelled arithmetic: which operand is the pointer is unknown, so all of them
+            // count (the conservative direction keeps warnings).
+            InstKind::Other { operands, .. } => {
+                for op in operands {
+                    add(op);
+                }
+            }
+            _ => {}
+        }
+    }
+    seen
+}
+
 pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> CheckResult {
     let callees = build_callee_table(module);
     let globals: HashMap<String, bool> = module
@@ -677,6 +786,9 @@ struct Analysis<'a> {
     /// position: the argument register, the register that memory holds, and whether a callee
     /// may have replaced it; see `build`.
     frees_through: HashMap<(usize, usize), Vec<(&'a str, &'a str, bool)>>,
+    /// The values this function uses for a memory access, closed over producers; W0001's gate
+    /// (K4). See `memory_access_values`.
+    derefed: HashSet<String>,
     /// Predecessor block indices of each block.
     preds: Vec<Vec<usize>>,
     live_after: Vec<Vec<HashSet<String>>>,
@@ -1474,6 +1586,7 @@ impl<'a> Analysis<'a> {
             maybe_replaced,
             slot_contents,
             frees_through,
+            derefed: memory_access_values(func, callees, opts),
             preds,
             live_after,
             init_state,
@@ -1533,24 +1646,41 @@ impl<'a> Analysis<'a> {
 
                 match &inst.kind {
                     InstKind::IntToPtr { copy_of: None, .. } => {
-                        let sev = if opts.deny_warnings {
-                            Severity::Error
+                        // K4's gate: a synthesized pointer this function never uses for a memory
+                        // access cannot take part in an ownership finding — it is only compared,
+                        // stored or returned — so the warning demotes to a note (same code and
+                        // span, so `by-check` keys stay stable). `deny_warnings` escalates a real
+                        // warning; a note is informational and never escalates.
+                        let deref = inst
+                            .result
+                            .as_deref()
+                            .is_some_and(|r| self.derefed.contains(r));
+                        let (sev, help) = if deref {
+                            (
+                                if opts.deny_warnings {
+                                    Severity::Error
+                                } else {
+                                    Severity::Warning
+                                },
+                                "prefer `getelementptr` on an existing pointer root, or annotate the instruction with `!borrir.unsafe`",
+                            )
                         } else {
-                            Severity::Warning
+                            (
+                                Severity::Note,
+                                "the synthesized pointer is never used for a memory access in this function",
+                            )
                         };
                         report.push(
                             Diagnostic {
                                 code: "W0001",
                                 severity: sev,
                                 function: self.func.name.clone(),
-                                message: "pointer provenance lost via `inttoptr`".to_string(),
-                                primary_label: "untracked pointer synthesized from integer".to_string(),
+                                message: "pointer provenance lost via `inttoptr".to_string(),
+                                primary_label: "untracked pointer synthesized from integer"
+                                    .to_string(),
                                 span: inst.span.clone(),
                                 secondary: Vec::new(),
-                                help: Some(
-                                    "prefer `getelementptr` on an existing pointer root, or annotate the instruction with `!borrir.unsafe`"
-                                        .to_string(),
-                                ),
+                                help: Some(help.to_string()),
                             },
                             &blk.label,
                         );
