@@ -99,8 +99,31 @@ new code touches `genl_dumpit_info`.
 
 ## Lore search
 
-(pending — the netdev NNTP walk is running; this section records the search
-and its hits when it returns)
+Walked the netdev group on lore's NNTP server over the newest 400,000
+articles (≈ 2023-08 → 2026-12, the same window the x25 and mesh
+searches used; the pre-2023 window is unsearched — the extack store
+was born 2018-10, see "What I may have wrong"), subject-matching
+`extack|netlink[-: ].*dump|dump.*netlink|netlink_dump|use-after-free.*netlink|ssfilter|ematch`
+(the last two serve D3). Two threads discuss the hazard:
+
+- **The mqprio/taprio extack series** — Vladimir Oltean, v4 Apr 2023
+  (`[PATCH v4 net-next 5/9] net/sched: pass netlink extack to mqprio
+and taprio offload`; v5; the AUTOSEL 6.3 backport is the same text):
+  the commit message of what became `c54876cd5961` states the hazard
+  exactly — _"the offload structure has a longer lifetime than the
+  extack structure. The driver is supposed to populate the extack
+  synchronously from ndo_setup_tc() and leave it alone afterwards. To
+  not have any use-after-free surprises, we zero out the extack
+  pointer when we leave taprio_enable_offload()"_ — and the series was
+  Acked by Jamal Hadi Salim. This is the guard the note's family read
+  already cites: the zeroing IS the revoking store.
+- **The genl_dumpit "use-after-free" patches** — Vasiliy Kovalev, Feb
+  2024: about pernet-ops registration order in `genl_init()`, not the
+  extack. The subject matches the walk's regex; the code does not.
+
+No report of a dangling extack in a dump callback (`netlink_dump`'s or
+genl's) exists in the walked window. Final coverage numbers land with
+the walk (see below).
 
 ## Impact
 
