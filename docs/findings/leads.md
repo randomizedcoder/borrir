@@ -47,9 +47,8 @@ Superseded for the net-corpus rows by [net-dig-plan.md](net-dig-plan.md),
 which the user ordered (`netlink_dump`, `arpd`, the iproute2 leads); the
 order below is the findings record's own priority for everything else.
 
-1. The E0007 concentrations by file: `net/core/dev.c` 8,
-   `net/sched/em_text.c` 6, `cls_api.c` 6, `act_api.c` 6,
-   `tcp_fastopen.c` 6, `igmp.c` 6.
+1. The E0007 concentrations by file: `net/sched/em_text.c` 6,
+   `cls_api.c` 6, `act_api.c` 6, `tcp_fastopen.c` 6, `igmp.c` 6.
 
 Done from the earlier list (2026-12-24): `netdev_rx_queue_reconfig`
 ([kernel-netdev-rxq-reconfig.md](kernel-netdev-rxq-reconfig.md), the
@@ -69,4 +68,9 @@ sync-RPC E0005 eight
 ([kernel-nfs-sync-rpc-args.md](kernel-nfs-sync-rpc-args.md) —
 three sub-shapes, no new K-item), and devmem's nine rows
 ([kernel-net-devmem-rows.md](kernel-net-devmem-rows.md) — the
-registry hand-off; devmem also closed the file's E0003/E0004 rows).
+registry hand-off; devmem also closed the file's E0003/E0004 rows),
+and dev.c's eight
+([kernel-net-dev-rows.md](kernel-net-dev-rows.md) — four publish
+variants of the same hand-off; the note also corrects the two-arms
+mechanism, noalias not rules, with errata appended to the lockd and
+retry-loop notes).

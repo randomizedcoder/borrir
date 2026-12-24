@@ -57,7 +57,10 @@ checker cannot prove it stable across calls.
 
 The E0007 pair names `%63` and `%88` — the two arms of the one
 `kzalloc_obj` statement at `:163` (the constant-size arm and the
-generic arm, `_kzalloc_noprof` both modeled by the rules), so each
+generic arm, both owned via clang's `noalias` — the kernel's
+`__malloc` attribute — not, as first written, "modeled by the
+rules"; see
+[kernel-net-dev-rows.md](kernel-net-dev-rows.md)), so each
 arm gets its own report. Every reachable inter-path exit passes
 through the `out:` kfree; the leak claims ride the same unreachable
 same-server-flip path.
