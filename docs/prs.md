@@ -121,7 +121,7 @@ The findings record (fork-local by design): [findings/scans.md](findings/scans.m
 (four corpora with provenance and by-check inventories),
 [findings/leads.md](findings/leads.md) (the triage queue),
 [findings/net-dig-plan.md](findings/net-dig-plan.md) (the networking
-dives, D1–D6 all executed), and thirteen read notes —
+dives, D1–D6 all executed), and fourteen read notes —
 [kernel-netlink-dump-extack.md](findings/kernel-netlink-dump-extack.md)
 (family-FP; lore walked),
 [iproute2-ssfilter-parse-leaks.md](findings/iproute2-ssfilter-parse-leaks.md)
@@ -144,7 +144,11 @@ retry-loop notes),
 [kernel-net-sched-rows.md](findings/kernel-net-sched-rows.md), and
 [kernel-net-fastopen-igmp-rows.md](findings/kernel-net-fastopen-igmp-rows.md)
 (closes the E0007 concentration queue: eight files, seven publish
-variants, one family — K5's item).
+variants, one family — K5's item), and
+[kernel-e0007-container-family.md](findings/kernel-e0007-container-family.md)
+(the K5 investigation phase: the residue as nine distinct mechanisms,
+the sysctl stack-struct family as the largest bucket at ≈43 net rows,
+the reproducer bank in `/tmp/k5-probe/`, and the fix ordering).
 
 ## #9 `kernel-w0001-deref` → #7 — high
 
