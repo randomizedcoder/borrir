@@ -19,9 +19,9 @@ with a reason.
 | K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review   | `kernel-slot-handoff`  | #5  | PR open; see 2026-12-23 log                            |
 | K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review   | `kernel-frees-through` | #6  | PR open; see 2026-12-23 log                            |
 | K2c  | same-module frees hop (`destroy` → inner free)                | todo        | —                      | —   | decide after K2b; may stay a harness-rules concern     |
-| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-progress | `kernel-field-flag`    | —   | fix + tests on the branch; see 2026-12-24 log          |
-| K4   | W0001 only when the synthesized pointer is dereferenced       | reproduced  | —                      | —   | probe `w0001.c`; 4 warnings, none dereferenced         |
-| K5   | E0005 families (setup-object, list backlink)                  | todo        | —                      | —   | collect fresh reproducers first                        |
+| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-review   | `kernel-field-flag`    | #7  | fix + tests; 12 fixture rows in xtcp2                  |
+| K4   | W0001 only when the synthesized pointer is dereferenced       | in-review   | `kernel-w0001-deref`   | #9  | `Severity::Note`; W0001 split measured on all 4 scans  |
+| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-progress | `kernel-stack-field-slots` | — | reproducers collected; sysctl family (≈43 rows) first; see 2026-12-24 log |
 | K6   | E0003/E0004/E0006 aggregate idioms                            | todo        | —                      | —   | reconcile against `feat/c-ownership-refinements` first |
 | S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo        | —                      | —   | after K1–K3                                            |
 | S3   | clippy in CI                                                  | todo        | —                      | —   | any time                                               |
@@ -106,6 +106,65 @@ K2b branch: 1740 findings, 211 E0007, 1041 W0001 — byte-identical before and
 after K2b.
 
 ## Work log
+
+### 2026-12-24 — K5 investigated on `kernel-stack-field-slots`
+
+The plan's directive for K5 was "collect fresh reproducers first". Done,
+and it reshaped the item: the E0005 families are a 11/11/16/5-row tail of
+which seven rows are exactly the intrusive-list backlink in `include/linux/list.h`'s
+inlined arms (the shape the plan wanted kernel reproducers for — now have
+seven); the publish families that dominate the E0007 remainder are a
+different and larger set. Full inventory in the fork-local findings record,
+`findings/kernel-e0007-container-family.md` (the nine mechanisms, IR
+anchors, reproducer bank, ordering); this entry records what the item now
+is and the first PR's shape.
+
+- **Reproducer bank** (`/tmp/k5-probe/`, freestanding, clang 22 through
+  the exact pipeline): `rps.c` — malloc, in-loop `free(map); map = NULL;
+  break;`, then `dev->slot = map` at the ret — **reproduces** E0007
+  maybe-freed (`escape()` only hands off Live/Contained roots; the
+  post-free null is refused by `null_tested_roots`). `xps.c` (loop-carried
+  maybe-alloc + plain publish) and `xps2.ll` (ptrtoint→inttoptr round
+  trip + volatile store) are **clean** — they pin the join-flip and
+  loop-backedge mechanisms separately.
+- **Instrumentation** (baseline worktree `/tmp/borrir-k7-base`, never
+  committed): `BORRIR_TRACE_ESCAPE=1` now prints the E0007 push state per
+  root, per-block out states, and per-pred views at chosen ret blocks.
+  Root causes so read: dev.c `__netif_set_xps_queue` (the kzalloc's two
+  arms CFG-reachable through the loop backedge refuse the null test,
+  join flips Escaped→Live), cls_api `tcf_chain0_head_change_cb_add`
+  (the publish guarded by `__list_add_valid_or_report`'s opaque i1 —
+  both arms publish, the skip edge keeps Live), and the sysctl family
+  below.
+- **The sysctl family** (the first PR, ≈43 net rows — sysctl_net_ipv4 24,
+  mptcp/ctrl 12, sysctl_net_core 7 — the single largest E0007
+  concentration): `tbl.data = kmalloc(); if (!tbl.data) return -ENOMEM;
+  …; proc_dostring(&tbl, …); kfree(tbl.data);` — six roots per function
+  (the inline kmalloc arms, identical register numbering across all
+  seven functions). Both views at the ret are Live: the `if (!tbl.data)`
+  test can't register and `kfree(tbl.data)` frees nothing, because the
+  slot machinery keys on `alloca ptr` registers only
+  (`checker.rs:1013-1022`) — a gep of a struct alloca (`tbl.data`) is
+  outside `clean_slots` entirely, so the store is never recorded in
+  `slot_store_pos` and no load of the field names the stored phi.
+- **Fix shape** (corrected same day — see the findings note's errata):
+  stack-struct-field slots — track `(alloca, gep-path)` the way K3
+  tracks heap fields, so per-statement gep re-materialization stops
+  mattering — **plus a position-aware call guard**: `slot_load_names_last_store`
+  today rejects any call over the address sharing the load's block or
+  reachable to it, regardless of order, and in this shape every load
+  and every call share block `%283`. The sound refinement: same-block
+  calls block only at an earlier position (`ci < ii`). With those two
+  pieces the null test registers (ENOMEM view → Null) and the fill
+  callee's argument (`tcp_get_available_ulp(tbl.data)`, before
+  `proc_dostring`) escapes the roots (freed view → Escaped) — every
+  view clears with no named-callee rules fact. Upstreamable as pure
+  machinery.
+- **Order after that** (impact over effort): plain atomics
+  (`cmpxchg`/`xchg`, ~8 rows), the post-free publish (`rps.c`, 2
+  verified rows, zero soundness risk), then container-teardown,
+  DEBUG_LIST guard, loop-backedge, tagged fields; the either-or
+  correlated-phi family stays the deferred K-item it already was.
 
 ### 2026-12-24 — K4 implemented on `kernel-w0001-deref`
 

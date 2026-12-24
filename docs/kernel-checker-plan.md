@@ -216,6 +216,27 @@ at 34b4b7b and will drift; the function names are the anchors.
 
 ### K5 — the E0005 families (setup-object, list backlink)
 
+*Amended 2026-12-24, after the reproducer collection the section asks for.*
+The reproducers reshaped the item. The E0005 remainder is a
+11/11/16/5-row tail of which seven rows are exactly the intrusive-list
+backlink (`include/linux/list.h`'s inlined arms — the kernel reproducers
+this section wanted); the setup-object idiom is gone (K2a/K3 absorbed its
+live instances). What dominates the E0007 remainder instead are the publish
+mechanisms K3's container hand-off does not yet reach — nine distinct
+mechanisms, inventoried with IR anchors and a reproducer bank in the
+fork-local findings record (`findings/kernel-e0007-container-family.md`;
+work-log entry 2026-12-24). First PR: the sysctl `struct ctl_table`
+family (≈43 net rows, the largest single mechanism) — stack-struct-field
+slots (track `(alloca, gep-path)` the way K3 tracks heap fields) plus a
+position-aware same-block call guard in `slot_load_names_last_store`
+(a call blocks a load only when it can execute before it); with those
+two pieces every view of the sysctl shape clears — the null test
+registers and the fill callee's argument escapes the roots — with no
+named-callee rules fact. Ordered after it by impact over effort: plain atomics, the
+post-free publish (`rps.c`), container teardown, the DEBUG_LIST guard,
+the loop-backedge null test, tagged fields. The either-or correlated-phi
+family stays a separate deferred item. Original text below.
+
 The postfilter's `_e0005` refutes two shapes of "stack pointer escapes via
 store into X": the intrusive-list backlink (`list_add(new, &local_head)`
 writes the stack head into the heap node's prev/next — keyed on the
