@@ -100,9 +100,9 @@ new code touches `genl_dumpit_info`.
 ## Lore search
 
 Walked the netdev group on lore's NNTP server over the newest 400,000
-articles (≈ 2023-08 → 2026-12, the same window the x25 and mesh
-searches used; the pre-2023 window is unsearched — the extack store
-was born 2018-10, see "What I may have wrong"), subject-matching
+articles (**2023-03-26 → 2026-12-24**, article 928,219 to 1,328,254 —
+the newest article is two hours old; the pre-2023 window is unsearched,
+see "What I may have wrong"), subject-matching
 `extack|netlink[-: ].*dump|dump.*netlink|netlink_dump|use-after-free.*netlink|ssfilter|ematch`
 (the last two serve D3). Two threads discuss the hazard:
 
@@ -122,8 +122,21 @@ and taprio offload`; v5; the AUTOSEL 6.3 backport is the same text):
   extack. The subject matches the walk's regex; the code does not.
 
 No report of a dangling extack in a dump callback (`netlink_dump`'s or
-genl's) exists in the walked window. Final coverage numbers land with
-the walk (see below).
+genl's) exists in the walked window: 1,021 subject hits, all 1,021
+articles fetched and grepped for `cb->extack`, dangling/stale/clear
+phrasings, and use-after-free. The `cb->extack` mentions are
+rtnetlink/devlink dump-implementation patches (the xarray iterator,
+`RTNL_FLAG_DUMP_UNLOCKED`, `ndo_fdb_dump_context` — the sibling of
+`5ab8c41cef30`'s →start(), which also threads extack into a dump
+context), none a lifetime bug. Two adjacent threads fix _uninitialized_
+extacks (nfnetlink's ACK path, `bf2ac490d28c` fallout, and
+`nh_res_bucket_migrate`) — a different family (init, not lifetime).
+
+The family's discipline is current: the newest member — tbf, May 2026
+(`[PATCH net-next 1/3] net: sched: tbf: add extack to offload params`)
+— sets `qopt.extack = NULL` before each offload command, the same
+revoking store taprio documented in 2023. The guard the note's family
+read found at every site is the one the subsystem itself maintains.
 
 ## Impact
 
