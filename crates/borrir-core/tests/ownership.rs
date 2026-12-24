@@ -35,6 +35,18 @@ fn merged_null() {
 }
 
 #[test]
+fn slot_call_order() {
+    // The call that takes the slot's address can have written the slot when
+    // it returns, so a load after it names no root; a call after the load
+    // has not run yet, so the load still names the stored pointer and the
+    // free through the reload consumes the allocation.
+    check_fixture(
+        include_str!("ir/slot-call-order.ll"),
+        &[("@call_before_load_still_blocks", "E0007")],
+    );
+}
+
+#[test]
 fn pointer_copies() {
     check_fixture(
         include_str!("ir/pointer-copies.ll"),

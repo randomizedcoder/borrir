@@ -12,19 +12,19 @@ with a reason.
 
 ## Item status
 
-| Item | What                                                          | Status      | Branch                 | PR  | Notes                                                  |
-| ---- | ------------------------------------------------------------- | ----------- | ---------------------- | --- | ------------------------------------------------------ |
-| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo        | —                      | —   | first item; enables the rest                           |
-| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review   | `kernel-err-bands`     | #4  | PR open; netlink scan measured, see 2026-12-22 log     |
-| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review   | `kernel-slot-handoff`  | #5  | PR open; see 2026-12-23 log                            |
-| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review   | `kernel-frees-through` | #6  | PR open; see 2026-12-23 log                            |
-| K2c  | same-module frees hop (`destroy` → inner free)                | todo        | —                      | —   | decide after K2b; may stay a harness-rules concern     |
-| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-review   | `kernel-field-flag`    | #7  | fix + tests; 12 fixture rows in xtcp2                  |
-| K4   | W0001 only when the synthesized pointer is dereferenced       | in-review   | `kernel-w0001-deref`   | #9  | `Severity::Note`; W0001 split measured on all 4 scans  |
-| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-progress | `kernel-stack-field-slots` | — | reproducers collected; sysctl family (≈43 rows) first; see 2026-12-24 log |
-| K6   | E0003/E0004/E0006 aggregate idioms                            | todo        | —                      | —   | reconcile against `feat/c-ownership-refinements` first |
-| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo        | —                      | —   | after K1–K3                                            |
-| S3   | clippy in CI                                                  | todo        | —                      | —   | any time                                               |
+| Item | What                                                          | Status      | Branch                     | PR  | Notes                                                                     |
+| ---- | ------------------------------------------------------------- | ----------- | -------------------------- | --- | ------------------------------------------------------------------------- |
+| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo        | —                          | —   | first item; enables the rest                                              |
+| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review   | `kernel-err-bands`         | #4  | PR open; netlink scan measured, see 2026-12-22 log                        |
+| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review   | `kernel-slot-handoff`      | #5  | PR open; see 2026-12-23 log                                               |
+| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review   | `kernel-frees-through`     | #6  | PR open; see 2026-12-23 log                                               |
+| K2c  | same-module frees hop (`destroy` → inner free)                | todo        | —                          | —   | decide after K2b; may stay a harness-rules concern                        |
+| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-review   | `kernel-field-flag`        | #7  | fix + tests; 12 fixture rows in xtcp2                                     |
+| K4   | W0001 only when the synthesized pointer is dereferenced       | in-review   | `kernel-w0001-deref`       | #9  | `Severity::Note`; W0001 split measured on all 4 scans                     |
+| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-progress | `kernel-stack-field-slots` | —   | reproducers collected; sysctl family (≈43 rows) first; see 2026-12-24 log |
+| K6   | E0003/E0004/E0006 aggregate idioms                            | todo        | —                          | —   | reconcile against `feat/c-ownership-refinements` first                    |
+| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo        | —                          | —   | after K1–K3                                                               |
+| S3   | clippy in CI                                                  | todo        | —                          | —   | any time                                                                  |
 
 Cross-branch context at the time of writing: PR 3 (`kernel-leak-shapes`) is
 open; PRs 1–2 are drafts; `feat/c-ownership-refinements` (15 commits) and its
@@ -121,7 +121,7 @@ is and the first PR's shape.
 
 - **Reproducer bank** (`/tmp/k5-probe/`, freestanding, clang 22 through
   the exact pipeline): `rps.c` — malloc, in-loop `free(map); map = NULL;
-  break;`, then `dev->slot = map` at the ret — **reproduces** E0007
+break;`, then `dev->slot = map` at the ret — **reproduces** E0007
   maybe-freed (`escape()` only hands off Live/Contained roots; the
   post-free null is refused by `null_tested_roots`). `xps.c` (loop-carried
   maybe-alloc + plain publish) and `xps2.ll` (ptrtoint→inttoptr round
@@ -139,7 +139,7 @@ is and the first PR's shape.
 - **The sysctl family** (the first PR, ≈43 net rows — sysctl_net_ipv4 24,
   mptcp/ctrl 12, sysctl_net_core 7 — the single largest E0007
   concentration): `tbl.data = kmalloc(); if (!tbl.data) return -ENOMEM;
-  …; proc_dostring(&tbl, …); kfree(tbl.data);` — six roots per function
+…; proc_dostring(&tbl, …); kfree(tbl.data);` — six roots per function
   (the inline kmalloc arms, identical register numbering across all
   seven functions). Both views at the ret are Live: the `if (!tbl.data)`
   test can't register and `kfree(tbl.data)` frees nothing, because the

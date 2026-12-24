@@ -4106,8 +4106,12 @@ fn slot_load_names_last_store<'a>(
     }
     // A call over the address in this block — even before the load — means the
     // callee may have written the slot; nothing after it in the block names a
-    // store.
-    if called.iter().any(|&(cb, _)| cb == bi) {
+    // store. A call *after* the load has not run yet when the load executes,
+    // so only a call at an earlier position in this block blocks: `fill(&p);
+    // use(p); other(&p);` reads the slot after the first call and before the
+    // second, and the store it names is still the last one the function put
+    // there.
+    if called.iter().any(|&(cb, ci)| cb == bi && ci < ii) {
         return None;
     }
     let store_blocks: Vec<usize> = {
@@ -4117,14 +4121,15 @@ fn slot_load_names_last_store<'a>(
         bs
     };
     // One stored pointer: every path to the load passes a store of it, and no
-    // call over the address can reach the load.
+    // call over the address can reach the load — except one that cannot have
+    // run before it, a call after the load in the same block.
     if let Some(val) = unique.get(slot) {
         let store_block_set: HashSet<usize> = store_blocks.iter().copied().collect();
         let any_store_on_every_path =
             !blocks_reachable_avoiding_set(0, &store_block_set, succs).contains(&bi);
-        let no_call_reaches = !called
-            .iter()
-            .any(|&(cb, _)| blocks_reachable_from(cb, succs).contains(&bi));
+        let no_call_reaches = !called.iter().any(|&(cb, ci)| {
+            (cb != bi || ci < ii) && blocks_reachable_from(cb, succs).contains(&bi)
+        });
         if any_store_on_every_path && no_call_reaches {
             return Some(val);
         }
@@ -4132,10 +4137,11 @@ fn slot_load_names_last_store<'a>(
     }
     // Several stored pointers. The store whose block every path to the load
     // passes is the last one on each of those paths, unless another store can
-    // sit between that block and the load.
+    // sit between that block and the load — or a call can, including one in
+    // this block only when it runs before the load.
     if called
         .iter()
-        .any(|&(cb, _)| blocks_reachable_from(cb, succs).contains(&bi))
+        .any(|&(cb, ci)| (cb != bi || ci < ii) && blocks_reachable_from(cb, succs).contains(&bi))
     {
         return None;
     }

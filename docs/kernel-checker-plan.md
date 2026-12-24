@@ -216,7 +216,7 @@ at 34b4b7b and will drift; the function names are the anchors.
 
 ### K5 — the E0005 families (setup-object, list backlink)
 
-*Amended 2026-12-24, after the reproducer collection the section asks for.*
+_Amended 2026-12-24, after the reproducer collection the section asks for._
 The reproducers reshaped the item. The E0005 remainder is a
 11/11/16/5-row tail of which seven rows are exactly the intrusive-list
 backlink (`include/linux/list.h`'s inlined arms — the kernel reproducers
