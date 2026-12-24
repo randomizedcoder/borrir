@@ -17,14 +17,15 @@ record's own statuses — [findings/README.md](findings/README.md).
 
 ## Summary
 
-| PR  | branch → base               | severity | fixes                                                                          | rows (before → after)                                                                                                         |
-| --- | --------------------------- | -------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
-| #3  | `kernel-leak-shapes` → main | high     | three clang shapes on the leak check (E0007)                                   | net/ipv4+6 E0007 461 → 147; NFS 905 → 241; netlink 441 → 131                                                                  |
-| #4  | `kernel-err-bands` → #3     | high     | error-band guards: an alloc that lands in an `IS_ERR`-style band is not a leak | netlink canonical E0007 169 → 127                                                                                             |
-| #5  | `kernel-slot-handoff` → #4  | medium   | a captured slot hands its contents off with the slot                           | `rt6_insert_exception` 2 rows; iproute2 49 → 48; netlink byte-identical                                                       |
-| #6  | `kernel-frees-through` → #5 | medium   | a frees-rule argument frees what its memory holds (`destroy(&w)`)              | probe clean; NFS byte-identical (real `rsi_free` needs K2c)                                                                   |
-| #7  | `kernel-field-flag` → #6    | medium   | two loads of one heap field are one flag; a writer between them retires it     | broad `net/`+`drivers/net/` 4379 → 4377, E0007 182 → 180 — exactly the `udp_tunnel_nic_register` pair; netlink byte-identical |
-| #8  | `findings-record` → #7      | docs     | the findings record: corpora, families, leads, six read notes                  | —                                                                                                                             |
+| PR  | branch → base               | severity | fixes                                                                                                                         | rows (before → after)                                                                                                                                                  |
+| --- | --------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| #3  | `kernel-leak-shapes` → main | high     | three clang shapes on the leak check (E0007)                                                                                  | net/ipv4+6 E0007 461 → 147; NFS 905 → 241; netlink 441 → 131                                                                                                           |
+| #4  | `kernel-err-bands` → #3     | high     | error-band guards: an alloc that lands in an `IS_ERR`-style band is not a leak                                                | netlink canonical E0007 169 → 127                                                                                                                                      |
+| #5  | `kernel-slot-handoff` → #4  | medium   | a captured slot hands its contents off with the slot                                                                          | `rt6_insert_exception` 2 rows; iproute2 49 → 48; netlink byte-identical                                                                                                |
+| #6  | `kernel-frees-through` → #5 | medium   | a frees-rule argument frees what its memory holds (`destroy(&w)`)                                                             | probe clean; NFS byte-identical (real `rsi_free` needs K2c)                                                                                                            |
+| #7  | `kernel-field-flag` → #6    | medium   | two loads of one heap field are one flag; a writer between them retires it                                                    | broad `net/`+`drivers/net/` 4379 → 4377, E0007 182 → 180 — exactly the `udp_tunnel_nic_register` pair; netlink byte-identical                                          |
+| #8  | `findings-record` → #7      | docs     | the findings record: corpora, families, leads, six read notes                                                                 | —                                                                                                                                                                      |
+| #9  | `kernel-w0001-deref` → #7   | high     | W0001 demotes to a note unless the synthesized pointer is used for a memory access in the function (the new `Severity::Note`) | non-W0001 byte-identical on all four scans; W0001 splits — net broad 972 → 310 warnings + 707 notes, netlink 833 → 286 + 589, NFS 1041 → 459 + 604, iproute2 1 → 1 + 0 |
 
 ## #3 `kernel-leak-shapes` → main — high
 
@@ -120,7 +121,7 @@ The findings record (fork-local by design): [findings/scans.md](findings/scans.m
 (four corpora with provenance and by-check inventories),
 [findings/leads.md](findings/leads.md) (the triage queue),
 [findings/net-dig-plan.md](findings/net-dig-plan.md) (the networking
-dives, D1–D6 all executed), and six read notes —
+dives, D1–D6 all executed), and thirteen read notes —
 [kernel-netlink-dump-extack.md](findings/kernel-netlink-dump-extack.md)
 (family-FP; lore walked),
 [iproute2-ssfilter-parse-leaks.md](findings/iproute2-ssfilter-parse-leaks.md)
@@ -129,8 +130,41 @@ dives, D1–D6 all executed), and six read notes —
 [iproute2-devlink-rows.md](findings/iproute2-devlink-rows.md) (fixes
 the `@.str.N` mechanism — the K6 refiner is sound),
 [iproute2-flush-buffer-rows.md](findings/iproute2-flush-buffer-rows.md),
-and [kernel-netdev-rxq-reconfig.md](findings/kernel-netdev-rxq-reconfig.md)
-(the swap phi-pair — the either-or lattice family's kernel instance).
+[kernel-netdev-rxq-reconfig.md](findings/kernel-netdev-rxq-reconfig.md)
+(the swap phi-pair — the either-or lattice family's kernel instance),
+[kernel-lockd-double-lookup.md](findings/kernel-lockd-double-lookup.md)
+(the partition pair — K-item witness),
+[kernel-nfs-retry-loops.md](findings/kernel-nfs-retry-loops.md) (the
+loop-join family),
+[kernel-nfs-sync-rpc-args.md](findings/kernel-nfs-sync-rpc-args.md),
+[kernel-net-devmem-rows.md](findings/kernel-net-devmem-rows.md),
+[kernel-net-dev-rows.md](findings/kernel-net-dev-rows.md) (also the
+two-arms mechanism correction, with errata in the lockd and
+retry-loop notes),
+[kernel-net-sched-rows.md](findings/kernel-net-sched-rows.md), and
+[kernel-net-fastopen-igmp-rows.md](findings/kernel-net-fastopen-igmp-rows.md)
+(closes the E0007 concentration queue: eight files, seven publish
+variants, one family — K5's item).
+
+## #9 `kernel-w0001-deref` → #7 — high
+
+K4 of the plan: W0001 was the largest count in every scan, and most of it
+was pointers that are only compared, stored or returned — `ERR_PTR`
+arithmetic, pointer tagging, address math. `memory_access_values()`
+seeds the values used for a memory access (every load/store pointer,
+arguments the `CallSite` table says are freed or moved, and the
+aggregate-copy intrinsics — C's `*a = *b` lowers to those) and closes
+backwards through the value-preserving producers, over-approximating
+toward kept warnings; the rest demotes to the new `Severity::Note`
+(same code and span — `by-check` keys and the selftest's code
+comparison cannot move). Non-W0001 rows byte-identical on all four
+scans; net broad 972 → 310 warnings + 707 notes, netlink 833 → 286 +
+589, NFS 1041 → 459 + 604, iproute2 1 → 1 + 0 (its one W0001 genuinely
+loads through). Reading note: the driver keys rows by severity, so 45
+positions holding both a kept and a demoted inttoptr split one deduped
+row into two — 972 keys become 1017, nothing new. 60 tests, the probe
+gains the loaded-through negative, xtcp2's kernel fixture gains both
+rows (12, still PASS).
 
 ## Drafts
 
@@ -146,9 +180,9 @@ and [kernel-netdev-rxq-reconfig.md](findings/kernel-netdev-rxq-reconfig.md)
 
 ## Gates (every PR in the stack)
 
-`cargo test --workspace` green (59 tests at #7), `nix fmt`,
+`cargo test --workspace` green (60 tests at #9), `nix fmt`,
 `nix flake check`, `examples/regressions` clean with default options,
-the xtcp2 selftests (kernel 10 rows, iproute2 12 rows), the probes
+the xtcp2 selftests (kernel 12 rows, iproute2 12 rows), the probes
 matrix re-verified (controls unchanged), and before/after scans with
 baseline worktree builds of the parent commit. Clippy is broken in
 the toolchain for base and branches alike (`check-cfg` needs
