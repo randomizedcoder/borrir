@@ -42,6 +42,10 @@ family's formal slot.
 
 ## The next session's reads, in order
 
+Superseded for the net-corpus rows by [net-dig-plan.md](net-dig-plan.md),
+which the user ordered (`netlink_dump`, `arpd`, the iproute2 leads); the
+order below is the findings record's own priority for everything else.
+
 1. `netdev_rx_queue_reconfig` — the only plain E0002 on the kernel surface;
    walk the IR.
 2. The bison family's one honest look (`ssfilter.tab.c` `yyparse`) — decides

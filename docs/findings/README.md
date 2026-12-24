@@ -20,6 +20,9 @@ The three parts:
 - [leads.md](leads.md) — the investigation queue: every row that is not a
   known false-positive family, with the first source read where one has
   happened, and what remains to be read.
+- [net-dig-plan.md](net-dig-plan.md) — the deep-dive plan for the
+  networking leads (`netlink_dump`'s extack, `arpd`, the iproute2 rows),
+  with the anchors already gathered and the order of reads.
 - one `*.md` per finding that gets investigated in full, named like the
   netlink corpus names them (`kernel-…`, `nfs-…`, `iproute2-…`), following the
   anatomy below.
