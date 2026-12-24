@@ -47,13 +47,16 @@ Superseded for the net-corpus rows by [net-dig-plan.md](net-dig-plan.md),
 which the user ordered (`netlink_dump`, `arpd`, the iproute2 leads); the
 order below is the findings record's own priority for everything else.
 
-1. `netdev_rx_queue_reconfig` — the only plain E0002 on the kernel surface;
-   walk the IR.
-2. The bison family's one honest look (`ssfilter.tab.c` `yyparse`) — decides
-   26 E0007 + 39 E0008 + 2 E0002 rows at once.
-3. `netlink_dump`'s history (git blame on `cb->extack`, lore search) — the
-   scoped-store family's evidence.
-4. The lockd/nfs double-lookup trio's IR confirm — names the family for the
+1. The lockd/nfs double-lookup trio's IR confirm — names the family for the
    checker (the merge lattice's either-or free/move), which is K-item
-   material, not a bug.
-5. `nfs_get_lock_context` and the NFS sync-RPC sites — one read each.
+   material, not a bug. The swap-instance's evidence is in
+   [kernel-netdev-rxq-reconfig.md](kernel-netdev-rxq-reconfig.md); the
+   lockd rows need their own IR walk to confirm the same shape.
+2. `nfs_get_lock_context` and the NFS sync-RPC sites — one read each.
+
+Done from the earlier list (2026-12-24): `netdev_rx_queue_reconfig`
+([kernel-netdev-rxq-reconfig.md](kernel-netdev-rxq-reconfig.md), the
+swap phi-pair), the bison family's honest look
+([iproute2-ssfilter-parse-leaks.md](iproute2-ssfilter-parse-leaks.md)
+— a real, novel leak), and `netlink_dump`'s history + lore
+([kernel-netlink-dump-extack.md](kernel-netlink-dump-extack.md)).

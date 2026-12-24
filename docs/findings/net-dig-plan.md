@@ -167,8 +167,9 @@ citations, one verdict.
 
 Order: **D1 → D3 → D2 → D4 → D5 → D6.** Progress 2026-12-24: **D1 done** —
 [kernel-netlink-dump-extack.md](kernel-netlink-dump-extack.md) closes it
-family-FP with the family read across `net/` (the lore section lands with
-the netdev NNTP walk); **D3 done** —
+family-FP with the family read across `net/`, lore landed (400,000
+netdev articles 2023-03 → 2026-12 walked, no dangling-extack report;
+tbf May 2026 still applies the revoking store); **D3 done** —
 [iproute2-ssfilter-parse-leaks.md](iproute2-ssfilter-parse-leaks.md)
 verifies a real leak (ss per-run, tc linearly in batch) and opens the
 posting question. **D2 done** — arpd scans clean of leads (18 functions, one E0006, the K6 aggregate idiom in `send_probe`); the db-5.3.28 recipe and the link-style DB entry note are in [scans.md](scans.md). D4 next — done the same day: [iproute2-ss-rows.md](iproute2-ss-rows.md) closes all 62 `ss.c` rows (the `:5109` E0005 is D1's never-read-stale class with no revoking store; the E0007s split into the opaque `freecon` wrapper, the render pool, exit-of-main, and D3's real leak). **D5 done** — [iproute2-devlink-rows.md](iproute2-devlink-rows.md) fixes the `@.str.N` mechanism (constant globals into may-write params; the K6 refiner — writing a string literal is UB — is sound) and closes the five E0007s as container hand-off. **D6 done** — [iproute2-flush-buffer-rows.md](iproute2-flush-buffer-rows.md): all four E0005s are the flush-buffer idiom, read only by dump callbacks inside the storing frame. D3 decides 67 rows with a cheap
