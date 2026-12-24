@@ -171,7 +171,7 @@ family-FP with the family read across `net/` (the lore section lands with
 the netdev NNTP walk); **D3 done** —
 [iproute2-ssfilter-parse-leaks.md](iproute2-ssfilter-parse-leaks.md)
 verifies a real leak (ss per-run, tc linearly in batch) and opens the
-posting question. **D2 done** — arpd scans clean of leads (18 functions, one E0006, the K6 aggregate idiom in `send_probe`); the db-5.3.28 recipe and the link-style DB entry note are in [scans.md](scans.md). D4 next — done the same day: [iproute2-ss-rows.md](iproute2-ss-rows.md) closes all 62 `ss.c` rows (the `:5109` E0005 is D1's never-read-stale class with no revoking store; the E0007s split into the opaque `freecon` wrapper, the render pool, exit-of-main, and D3's real leak). D3 decides 67 rows with a cheap
+posting question. **D2 done** — arpd scans clean of leads (18 functions, one E0006, the K6 aggregate idiom in `send_probe`); the db-5.3.28 recipe and the link-style DB entry note are in [scans.md](scans.md). D4 next — done the same day: [iproute2-ss-rows.md](iproute2-ss-rows.md) closes all 62 `ss.c` rows (the `:5109` E0005 is D1's never-read-stale class with no revoking store; the E0007s split into the opaque `freecon` wrapper, the render pool, exit-of-main, and D3's real leak). **D5 done** — [iproute2-devlink-rows.md](iproute2-devlink-rows.md) fixes the `@.str.N` mechanism (constant globals into may-write params; the K6 refiner — writing a string literal is UB — is sound) and closes the five E0007s as container hand-off. D3 decides 67 rows with a cheap
 userspace test; D2 is now mechanical (the db hunt is done) and the
 user-named next; D4–D6 are read-and-close work. Every item updates
 [leads.md](leads.md) and [scans.md](scans.md) in the same session as its
