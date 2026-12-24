@@ -47,8 +47,6 @@ Superseded for the net-corpus rows by [net-dig-plan.md](net-dig-plan.md),
 which the user ordered (`netlink_dump`, `arpd`, the iproute2 leads); the
 order below is the findings record's own priority for everything else.
 
-1. The E0007 concentrations by file: `tcp_fastopen.c` 6, `igmp.c` 6.
-
 Done from the earlier list (2026-12-24): `netdev_rx_queue_reconfig`
 ([kernel-netdev-rxq-reconfig.md](kernel-netdev-rxq-reconfig.md), the
 swap phi-pair), the bison family's honest look
@@ -76,4 +74,8 @@ retry-loop notes), and the net/sched trio
 ([kernel-net-sched-rows.md](kernel-net-sched-rows.md) — em_text's
 integer-typed container field, cls_api's list_add, act_api's
 out-param container; the six-roots-per-statement arithmetic
-confirmed across files).
+confirmed across files), and fastopen + igmp
+([kernel-net-fastopen-igmp-rows.md](kernel-net-fastopen-igmp-rows.md)
+— the untagged xchg and the tomb-head rcu_assign_pointer; the
+concentration queue is closed: eight files, seven publish variants,
+one family, K5 its checker-side item).
