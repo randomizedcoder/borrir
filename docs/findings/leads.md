@@ -17,7 +17,7 @@ family's formal slot.
 | `net/core/net_test.c:1813` E0005                     | `netmem_ref_test_tcp_devmem_recv`       | family-FP (read)                   | A KUnit case storing a stack binding into its global fixture. Test code; benign.                                                                                                                                                                                                                                     |
 | `net/ipv4/udp_tunnel_nic.c:779` E0007 ×2             | `udp_tunnel_nic_alloc`                  | family, read-owed                  | The `err_free_prev_entries` unwind: a loop of `kzalloc_obj` entries freed by walking the array again on error — the loop merge loses the per-iteration free. Stays until the array-unwind family has a slot.                                                                                                         |
 | `net/ipv4/sysctl_net_ipv4.c:255` E0007 ×24           | `proc_tcp_available_congestion_control` | family (container hand-off)        | `kstrdup` cached into the netns, freed at teardown. The store-into-container escape; K2b's machinery is the building block.                                                                                                                                                                                          |
-| the E0007 remainder (129 canonical / 180 broad)      | spread                                  | family, read-owed by concentration | `net/core/dev.c` 8, `net/sched/em_text.c` 6, `cls_api.c` 6, `act_api.c` 6, `tcp_fastopen.c` 6, `igmp.c` 6, `net-sysfs.c` 6 — read 2026-12-24: the RPS hand-off (`queue->rps_map` at `:1024` via plain store, `queue->rps_flow_table` at `:1146` via `xchg` of a _tagged_ pointer — `tag_ptr                          | = (ilog2(mask)+1)`, and the OR breaks provenance so the ownership store never names the root; the queue frees on replacement, `kfree_rcu`/`kvfree_rcu_mightsleep`), the container-hand-off family like devlink's — `devmem.c` 6 — async/callback hand-offs first, then the rest. |
+| the E0007 remainder (129 canonical / 180 broad)      | spread                                  | family, read-owed by concentration | `net/core/dev.c` 8, `net/sched/em_text.c` 6, `cls_api.c` 6, `act_api.c` 6, `tcp_fastopen.c` 6, `igmp.c` 6, `net-sysfs.c` 6 — read 2026-12-24: the RPS hand-off (`queue->rps_map` at `:1024` via plain store, `queue->rps_flow_table` at `:1146` via `xchg` of a _tagged_ pointer — `tag_ptr                          | = (ilog2(mask)+1)`, and the OR breaks provenance so the ownership store never names the root; the queue frees on replacement, `kfree_rcu`/`kvfree_rcu_mightsleep`), the container-hand-off family like devlink's — `devmem.c`6 read 2026-12-24: [kernel-net-devmem-rows.md](kernel-net-devmem-rows.md) — the registry hand-off (three kvmalloc statements × two arms into the binding's fields,`xa_alloc_cyclic` `:341`, teardown frees `:76/:86/:87`), plus the two `@.str` E0004s (K6) and the xarray id-out E0003 (rxq's sibling). |
 
 ## NFS
 
@@ -47,10 +47,9 @@ Superseded for the net-corpus rows by [net-dig-plan.md](net-dig-plan.md),
 which the user ordered (`netlink_dump`, `arpd`, the iproute2 leads); the
 order below is the findings record's own priority for everything else.
 
-1. The E0007 concentrations by file, net side first: `net/core/dev.c`
-   8, `net/sched/em_text.c` 6, `cls_api.c` 6, `act_api.c` 6,
-   `tcp_fastopen.c` 6, `igmp.c` 6, `devmem.c` 6 — async/callback
-   hand-offs first (`devmem.c`), then the rest.
+1. The E0007 concentrations by file: `net/core/dev.c` 8,
+   `net/sched/em_text.c` 6, `cls_api.c` 6, `act_api.c` 6,
+   `tcp_fastopen.c` 6, `igmp.c` 6.
 
 Done from the earlier list (2026-12-24): `netdev_rx_queue_reconfig`
 ([kernel-netdev-rxq-reconfig.md](kernel-netdev-rxq-reconfig.md), the
@@ -68,4 +67,6 @@ pair; only the realloc sub-shape is K-item material, the
 opaque-re-guard sub-shape is a corpus-flag decision), and the
 sync-RPC E0005 eight
 ([kernel-nfs-sync-rpc-args.md](kernel-nfs-sync-rpc-args.md) —
-three sub-shapes, no new K-item).
+three sub-shapes, no new K-item), and devmem's nine rows
+([kernel-net-devmem-rows.md](kernel-net-devmem-rows.md) — the
+registry hand-off; devmem also closed the file's E0003/E0004 rows).
