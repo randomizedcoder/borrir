@@ -9,7 +9,8 @@ not what was intended.
 What the scans _find_ — the corpus inventories, the false-positive families,
 and the queue of leads to investigate at source — is the
 [findings record](findings/README.md) (`findings/scans.md`, `findings/leads.md`);
-this file stays the checker-side story.
+this file stays the checker-side story. The open PRs, one summary and
+severity per PR, are [prs.md](prs.md).
 
 Statuses: `todo` → `reproduced` → `in-progress` (branch exists) →
 `in-review` (PR open) → `done` (merged to main) — plus `blocked` and `dropped`
