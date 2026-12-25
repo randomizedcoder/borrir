@@ -792,6 +792,8 @@ struct Analysis<'a> {
     /// Predecessor block indices of each block.
     preds: Vec<Vec<usize>>,
     live_after: Vec<Vec<HashSet<String>>>,
+    /// Registers other than `phi`s that carry each heap root; see `Transfer::escape`.
+    root_carriers: HashMap<String, HashSet<String>>,
     init_state: BTreeMap<String, OwnState>,
     in_states: Vec<Option<BTreeMap<String, OwnState>>>,
     out_states: Vec<Option<BTreeMap<String, OwnState>>>,
@@ -1566,6 +1568,39 @@ impl<'a> Analysis<'a> {
         // error pointer or the zero-size sentinel has not allocated on the edge
         // that takes them.
         let flag_guards = FlagGuards::build(func, &roots, callees, opts, &copies, &succs, &preds);
+        // The blocks that free each heap root with a call (`kfree(p); p = NULL;`): a
+        // NULL leaf a tested `phi` receives from such a block is the freed path, so the
+        // test is a not-freed guard on the other edge.
+        let mut frees_root_in: HashMap<String, HashSet<usize>> = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for inst in &blk.instructions {
+                let InstKind::Call {
+                    callee,
+                    is_asm,
+                    args,
+                    attrs,
+                    ..
+                } = &inst.kind
+                else {
+                    continue;
+                };
+                let site = CallSite::new(callee, callees, *is_asm, attrs, opts);
+                for (idx, arg) in args.iter().enumerate() {
+                    if !arg.is_ptr || site.effect(idx, arg) != ArgEffect::Free {
+                        continue;
+                    }
+                    let val = copied_register(&copies, &arg.value);
+                    if is_heap_root(&roots, val) {
+                        frees_root_in.entry(val.to_string()).or_default().insert(bi);
+                    }
+                    if let Some(p) = prov.get(val) {
+                        for r in &p.roots {
+                            frees_root_in.entry(r.clone()).or_default().insert(bi);
+                        }
+                    }
+                }
+            }
+        }
         let defs: HashMap<&str, &InstKind> = func
             .blocks
             .iter()
@@ -1588,6 +1623,7 @@ impl<'a> Analysis<'a> {
                             tested,
                             &blk.label,
                             &copies,
+                            &frees_root_in,
                         ) {
                             null_tests.insert(res.clone(), (tested_roots, *eq));
                         }
@@ -1603,6 +1639,7 @@ impl<'a> Analysis<'a> {
                                 tested,
                                 &blk.label,
                                 &copies,
+                                &frees_root_in,
                             ) {
                                 null_tests.insert(res.clone(), (tested_roots, err_when_true));
                             }
@@ -1665,6 +1702,35 @@ impl<'a> Analysis<'a> {
         }
 
         let nblocks = func.blocks.len();
+        // Registers other than `phi`s that carry each heap root. A hand-off judged
+        // through a `phi` (see `Transfer::escape`) speaks for the root only while
+        // nothing else names the allocation; a use of one of these past the hand-off
+        // is a use of freed memory on the path that freed it.
+        let phi_results: HashSet<&str> = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| matches!(i.kind, InstKind::Phi { .. }))
+            .filter_map(|i| i.result.as_deref())
+            .collect();
+        let mut root_carriers: HashMap<String, HashSet<String>> = HashMap::new();
+        for (reg, p) in prov.iter() {
+            if phi_results.contains(reg.as_str()) {
+                continue;
+            }
+            for r in &p.roots {
+                root_carriers
+                    .entry(r.clone())
+                    .or_default()
+                    .insert(reg.clone());
+            }
+        }
+        for r in roots.keys() {
+            root_carriers
+                .entry(r.clone())
+                .or_default()
+                .insert(r.clone());
+        }
         let mut in_states: Vec<Option<BTreeMap<String, OwnState>>> = vec![None; nblocks];
         let mut out_states: Vec<Option<BTreeMap<String, OwnState>>> = vec![None; nblocks];
 
@@ -1675,6 +1741,9 @@ impl<'a> Analysis<'a> {
             let transfer = Transfer {
                 prov: &prov,
                 roots: &roots,
+                derived_from: &derived_from,
+                live_after: &live_after,
+                root_carriers: &root_carriers,
                 maybe_replaced: &maybe_replaced,
                 slot_contents: &slot_contents,
                 frees_through: &frees_through,
@@ -1746,6 +1815,7 @@ impl<'a> Analysis<'a> {
             derefed: memory_access_values(func, callees, opts),
             preds,
             live_after,
+            root_carriers,
             init_state,
             in_states,
             out_states,
@@ -1760,6 +1830,9 @@ impl<'a> Analysis<'a> {
         let transfer = Transfer {
             prov: &self.prov,
             roots: &self.roots,
+            derived_from: &self.derived_from,
+            live_after: &self.live_after,
+            root_carriers: &self.root_carriers,
             maybe_replaced: &self.maybe_replaced,
             slot_contents: &self.slot_contents,
             frees_through: &self.frees_through,
@@ -2352,6 +2425,10 @@ impl<'a> Analysis<'a> {
 struct Transfer<'a> {
     prov: &'a HashMap<String, Provenance>,
     roots: &'a BTreeMap<String, RootInfo>,
+    derived_from: &'a HashMap<&'a str, &'a str>,
+    live_after: &'a [Vec<HashSet<String>>],
+    /// Registers other than `phi`s that carry each heap root; see `quiet_after`.
+    root_carriers: &'a HashMap<String, HashSet<String>>,
     maybe_replaced: &'a HashMap<String, String>,
     slot_contents: &'a HashMap<&'a str, &'a str>,
     frees_through: &'a HashMap<(usize, usize), Vec<(&'a str, &'a str, bool)>>,
@@ -2386,7 +2463,7 @@ impl Transfer<'_> {
                 // root). A store into a local alloca is not; a store into a heap
                 // object this function owns is containment.
                 let Some(dp) = self.prov.get(ptr) else {
-                    self.escape(val, true, state);
+                    self.escape(val, true, pos, state);
                     return;
                 };
                 let dest_escapes = dp.roots.iter().any(|r| {
@@ -2396,7 +2473,7 @@ impl Transfer<'_> {
                     )
                 });
                 if dest_escapes {
-                    self.escape(val, true, state);
+                    self.escape(val, true, pos, state);
                     return;
                 }
 
@@ -2443,7 +2520,7 @@ impl Transfer<'_> {
                             // A borrow that the callee may keep is a hand-off when the
                             // caller asked for that reading of a capturing call.
                             if self.opts.escape_on_call && site.may_capture(idx, arg) {
-                                self.escape(&arg.value, false, state);
+                                self.escape(&arg.value, false, pos, state);
                                 // The address can be a stack slot this function stored a
                                 // pointer in: a callee that may keep the slot's address may
                                 // keep, free, or replace what the slot holds, so that
@@ -2452,7 +2529,7 @@ impl Transfer<'_> {
                                 // not one value, and a slot freed before the hand-off has
                                 // nothing left to hand over.
                                 if let Some(stored) = self.slot_contents.get(arg.value.as_str()) {
-                                    self.escape(stored, true, state);
+                                    self.escape(stored, true, pos, state);
                                 }
                             }
                             continue;
@@ -2462,7 +2539,7 @@ impl Transfer<'_> {
                     // stored, or the callee replaced that and had to release it. The stored
                     // pointer does not leak either way, and may or may not be freed here.
                     if let Some(stored) = self.maybe_replaced.get(&arg.value) {
-                        self.escape(stored, false, state);
+                        self.escape(stored, false, pos, state);
                     }
                     // A frees-rule argument can name the memory that holds the allocation
                     // instead of the allocation itself: `destroy(&w)` frees what the slot
@@ -2476,7 +2553,7 @@ impl Transfer<'_> {
                                 continue;
                             }
                             if replaced {
-                                self.escape(contents, false, state);
+                                self.escape(contents, false, pos, state);
                             } else if let Some(p) = self.prov.get(contents) {
                                 for root in &p.roots {
                                     consume(root, &update, state);
@@ -2505,16 +2582,47 @@ impl Transfer<'_> {
     /// `contents`, also what is stored in those roots. A store hands the whole object over; a
     /// capturing call usually only borrows it (an init helper), so if the caller later frees the
     /// object, its contents still leak.
-    fn escape(&self, val: &str, contents: bool, state: &mut BTreeMap<String, OwnState>) {
+    /// Whether nothing but `phi`s still names the root `r` after `pos`: a use of the
+    /// root's own register, or of a copy of it, past a hand-off through a `phi` is a
+    /// use of freed memory on the path that freed it, so the hand-off must not speak
+    /// for the root while one is still to come.
+    fn quiet_after(&self, r: &str, pos: (usize, usize)) -> bool {
+        self.root_carriers
+            .get(r)
+            .map(|carriers| {
+                carriers
+                    .iter()
+                    .all(|v| !self.live_after[pos.0][pos.1].contains(v.as_str()))
+            })
+            .unwrap_or(true)
+    }
+
+    fn escape(
+        &self,
+        val: &str,
+        contents: bool,
+        pos: (usize, usize),
+        state: &mut BTreeMap<String, OwnState>,
+    ) {
         let Some(p) = self.prov.get(val) else { return };
 
         // The roots of `val` itself, held directly or inside an owned object.
         let mut work: Vec<String> = Vec::new();
         for r in &p.roots {
-            let owned = matches!(
-                state.get(r),
-                Some(OwnState::Live | OwnState::Contained { .. })
-            );
+            // A hand-off is judged through the handed pointer's own reading: when a
+            // freed path left a `phi` NULL, the paths that put `r` in that `phi` still
+            // own it (`kfree(map); map = NULL;` then `queue->rps_map = map`), so the
+            // `phi`'s entry decides, not the root's own state, which joins the freed
+            // path in. The root's register must go quiet after the hand-off for that.
+            let owned = match state_through(val, r, &self.derived_from, state) {
+                Some(OwnState::Live | OwnState::Contained { .. }) if self.quiet_after(r, pos) => {
+                    true
+                }
+                _ => matches!(
+                    state.get(r),
+                    Some(OwnState::Live | OwnState::Contained { .. })
+                ),
+            };
             if requires_drop(self.roots, r) && owned {
                 state.insert(r.clone(), OwnState::Escaped);
                 work.push(r.clone());
@@ -4495,6 +4603,7 @@ fn null_tested_roots(
     ptr: &str,
     test_block: &str,
     copies: &HashMap<&str, &str>,
+    frees_root_in: &HashMap<String, HashSet<usize>>,
 ) -> Option<Vec<String>> {
     if is_heap_root(roots, ptr) {
         return Some(vec![ptr.to_string()]);
@@ -4552,7 +4661,10 @@ fn null_tested_roots(
     // A NULL `ptr` says a root owns nothing only when its allocating call cannot have run
     // before an edge that feeds the phis another value. `m = malloc(n); p = c ? m : NULL;
     // if (!p) return;` still owns `m` on the `NULL` edge, so those phis decide nothing
-    // about `m`. The same holds for a second root allocated while the first is live.
+    // about `m`. The same holds for a second root allocated while the first is live. A
+    // NULL fed by the block that freed the root is different: that edge is the freed
+    // path itself, so the phi holds the root only on paths that did not free it, and the
+    // test is a not-freed guard on the other edge.
     for root in &tested {
         let alloc_block = func.blocks.iter().position(|b| {
             b.instructions
@@ -4560,10 +4672,16 @@ fn null_tested_roots(
                 .any(|i| i.result.as_deref() == Some(root.as_str()))
         })?;
         let after_alloc = blocks_reachable_from(alloc_block, succs);
-        let other_value_after_alloc = leaves.iter().filter(|(v, _)| v != root).any(|(_, label)| {
+        let other_value_after_alloc = leaves.iter().filter(|(v, _)| v != root).any(|(v, label)| {
             block_index
                 .get(*label)
-                .map(|bi| after_alloc.contains(bi))
+                .map(|bi| {
+                    after_alloc.contains(bi)
+                        && (*v != NULL_OPERAND
+                            || !frees_root_in
+                                .get(root.as_str())
+                                .is_some_and(|blocks| blocks.contains(bi)))
+                })
                 .unwrap_or(true)
         });
         if other_value_after_alloc {
@@ -4572,8 +4690,14 @@ fn null_tested_roots(
         // An intermediate phi may already hold NULL when the allocation runs.
         // Its leaves only describe this allocation if every subsequent path
         // to the forwarding edge re-evaluates the phi. Phis in the allocating
-        // block itself are evaluated before the call.
-        for &(def, pred) in &forwarded {
+        // block itself are evaluated before the call. The tested `phi` is
+        // fresh at a test in its own block whenever that block is not the
+        // allocating one: its value at the test is this evaluation, never a
+        // stale one.
+        for (fi, &(def, pred)) in forwarded.iter().enumerate() {
+            if fi == 0 && def == pred && def != alloc_block {
+                continue;
+            }
             if after_alloc.contains(&pred)
                 && blocks_reachable_avoiding(alloc_block, def, succs).contains(&pred)
             {

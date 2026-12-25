@@ -79,6 +79,24 @@ fn asm_elementtype() {
     );
 }
 
+/// A publish after a maybe-free join hands the allocation off through the
+/// `phi` the freed path fed NULL (the kernel's `kfree(map); map = NULL;`
+/// then `queue->rps_map = map`), but only while the root's own register
+/// goes quiet after the hand-off: a use of it past the publish is a use of
+/// freed memory on the freed path, so that shape keeps its rows.
+#[test]
+fn postfree_publish() {
+    check_fixture(
+        include_str!("ir/postfree-publish.ll"),
+        &[
+            ("@postfree_stale_alias", "E0008"),
+            ("@postfree_stale_alias", "E0007"),
+            ("@postfree_guarded_alias", "E0008"),
+            ("@postfree_guarded_alias", "E0007"),
+        ],
+    );
+}
+
 /// A stack-struct field is a slot keyed on the `alloca` and the constant
 /// index path, so a fresh `getelementptr` per statement addresses the same
 /// field; the call, ambiguity, and opaque-store guards match the plain-slot
