@@ -263,8 +263,12 @@ NULL-guard shape (`netdev_core_stats_alloc`'s 2 rows) is the either-or
 correlated-phi family — the escape fires, the skip edge joins, the
 lattice keeps the row — and the tagged `xchg` share stacks with the
 integer-field item. The corrected ordering after it by impact over
-effort: the post-free publish (`rps.c`), container teardown, the
-DEBUG_LIST guard, the loop-backedge null test, tagged fields, the
+effort: ~~the post-free publish (`rps.c`)~~ **done in #12**
+(`kernel-postfree-publish`: the freed path feeds the merge `phi` NULL,
+so the hand-off is judged through the `phi`'s entry — and only while
+the root's own register goes quiet after it, keeping the stale-alias
+rows — 2 E0007 rows measured, zero new), then container teardown,
+the DEBUG_LIST guard, the loop-backedge null test, tagged fields, the
 `proc_do*` field-stability fact for `proc_tcp_fastopen_key`. The
 either-or correlated-phi family stays a separate deferred item.
 Original text below.

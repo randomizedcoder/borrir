@@ -12,19 +12,19 @@ with a reason.
 
 ## Item status
 
-| Item | What                                                          | Status    | Branch                                                    | PR       | Notes                                                                                                                          |
-| ---- | ------------------------------------------------------------- | --------- | --------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo      | —                                                         | —        | first item; enables the rest                                                                                                   |
-| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review | `kernel-err-bands`                                        | #4       | PR open; netlink scan measured, see 2026-12-22 log                                                                             |
-| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review | `kernel-slot-handoff`                                     | #5       | PR open; see 2026-12-23 log                                                                                                    |
-| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review | `kernel-frees-through`                                    | #6       | PR open; see 2026-12-23 log                                                                                                    |
-| K2c  | same-module frees hop (`destroy` → inner free)                | todo      | —                                                         | —        | decide after K2b; may stay a harness-rules concern                                                                             |
-| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-review | `kernel-field-flag`                                       | #7       | fix + tests; 12 fixture rows in xtcp2                                                                                          |
-| K4   | W0001 only when the synthesized pointer is dereferenced       | in-review | `kernel-w0001-deref`                                      | #9       | `Severity::Note`; W0001 split measured on all 4 scans                                                                          |
-| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-review | `kernel-stack-field-slots`, `kernel-asm-elementtype-args` | #10, #11 | #10: sysctl family measured clear (44 E0007 rows); #11: the atomics family was a parser bug — 9 E0007 rows; see 2026-12-24 log |
-| K6   | E0003/E0004/E0006 aggregate idioms                            | todo      | —                                                         | —        | reconcile against `feat/c-ownership-refinements` first                                                                         |
-| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo      | —                                                         | —        | after K1–K3                                                                                                                    |
-| S3   | clippy in CI                                                  | todo      | —                                                         | —        | any time                                                                                                                       |
+| Item | What                                                          | Status    | Branch                                                                               | PR            | Notes                                                                                                                                                                               |
+| ---- | ------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------ | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo      | —                                                                                    | —             | first item; enables the rest                                                                                                                                                        |
+| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review | `kernel-err-bands`                                                                   | #4            | PR open; netlink scan measured, see 2026-12-22 log                                                                                                                                  |
+| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review | `kernel-slot-handoff`                                                                | #5            | PR open; see 2026-12-23 log                                                                                                                                                         |
+| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review | `kernel-frees-through`                                                               | #6            | PR open; see 2026-12-23 log                                                                                                                                                         |
+| K2c  | same-module frees hop (`destroy` → inner free)                | todo      | —                                                                                    | —             | decide after K2b; may stay a harness-rules concern                                                                                                                                  |
+| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-review | `kernel-field-flag`                                                                  | #7            | fix + tests; 12 fixture rows in xtcp2                                                                                                                                               |
+| K4   | W0001 only when the synthesized pointer is dereferenced       | in-review | `kernel-w0001-deref`                                                                 | #9            | `Severity::Note`; W0001 split measured on all 4 scans                                                                                                                               |
+| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-review | `kernel-stack-field-slots`, `kernel-asm-elementtype-args`, `kernel-postfree-publish` | #10, #11, #12 | #10: sysctl family measured clear (44 E0007 rows); #11: the atomics family was a parser bug — 9 E0007 rows; #12: the post-free publish, 2 rows + the quiet gate; see 2026-12-24 log |
+| K6   | E0003/E0004/E0006 aggregate idioms                            | todo      | —                                                                                    | —             | reconcile against `feat/c-ownership-refinements` first                                                                                                                              |
+| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo      | —                                                                                    | —             | after K1–K3                                                                                                                                                                         |
+| S3   | clippy in CI                                                  | todo      | —                                                                                    | —             | any time                                                                                                                                                                            |
 
 Cross-branch context at the time of writing: PR 3 (`kernel-leak-shapes`) is
 open; PRs 1–2 are drafts; `feat/c-ownership-refinements` (15 commits) and its
@@ -106,6 +106,54 @@ K2b branch: 1740 findings, 211 E0007, 1041 W0001 — byte-identical before and
 after K2b.
 
 ## Work log
+
+### 2026-12-24 — K5's third PR on `kernel-postfree-publish`
+
+Mechanism 1 (the post-free publish, `rps.c`'s
+`netdev_rx_queue_set_rps_mask`):
+
+```c
+map = kzalloc(...);
+if (i) map->len = i; else { kfree(map); map = NULL; }
+rcu_assign_pointer(queue->rps_map, map);
+```
+
+The freed path feeds the merge `phi` NULL, so the paths that put the root
+in that `phi` still own it — but the publish's hand-off was refused twice:
+`escape()` judged ownership by the root's own state, which joins the freed
+path in (MaybeFreed), and `null_tested_roots` refused the null test because
+its NULL leaf is fed by a block reachable after the allocation. Three
+changes, each pinned: `escape()` now judges through `state_through(val,
+root)` — the `phi`'s own entry decides; the hand-off speaks for the root
+only while the root's own register goes quiet after it (a use of the root,
+or of a copy, past the publish is a use of freed memory on the path that
+freed it — those shapes keep their E0008+E0007 rows, found and pinned via a
+probe before shipping); and `null_tested_roots` accepts a NULL leaf fed by
+the block that frees the root — that edge is the freed path itself — plus a
+first-tuple freshness fix (the tested `phi` is fresh at a test in its own
+block when that block is not the allocating one; the intermediate-phi
+refusals and the phi-in-the-allocating-block one are untouched).
+
+- **Measured** against a `556de63` baseline worktree build
+  (`/tmp/{nl3,nlb,nfs3,ipr3}-k7-{base,new}`): E0007 netlink canonical
+  **115 → 113**, net broad **140 → 138** (`netdev_rx_queue_set_rps_mask`
+  `%463`/`%937` — the two `kzalloc` arms of the profiler guard, read and
+  verified at net-sysfs.c:997-1036); NFS and iproute2 **byte-identical**;
+  **zero new rows on all four scans**. The `%.0244` publish goes through
+  `ptrtoint`/`inttoptr` — the `#11` round-trip copy chain reaches it.
+- The findings note's "igmp share unverified" is resolved: `sf_setstate`'s
+  6 rows are **not** this mechanism (they stay).
+- Fixtures: `tests/ir/postfree-publish.ll` — the publish clean, the
+  stale-alias-after-publish shape (E0008+E0007, the quiet gate's boundary),
+  the guarded-alias shape (the same two rows — liveness is path-insensitive
+  there, and the rows stay) — + `postfree_publish`; verified to pin (the
+  parent reports the publish as an E0007 the test does not expect). xtcp2's
+  kernel fixture gains the same shapes as C (`postfree_publish` clean,
+  `postfree_stale_alias` E0007+E0008): 18 rows, all PASS, pin verified
+  against the parent binary. 64 tests, `nix fmt`, `nix flake check`,
+  regressions clean, probes: only `rps.ssa` moved (1 → 0, the mechanism-1
+  pin); `rps.o0` stays 1 (the slot-held-two-values boundary, documented in
+  the K5 first-PR entry), everything else unchanged.
 
 ### 2026-12-24 — K5's second PR on `kernel-asm-elementtype-args`
 
