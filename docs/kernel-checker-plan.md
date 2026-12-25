@@ -232,7 +232,20 @@ position-aware same-block call guard in `slot_load_names_last_store`
 (a call blocks a load only when it can execute before it); with those
 two pieces every view of the sysctl shape clears — the null test
 registers and the fill callee's argument escapes the roots — with no
-named-callee rules fact. Ordered after it by impact over effort: plain atomics, the
+named-callee rules fact.
+
+_Amended 2026-12-24, after the first PR landed on `kernel-stack-field-slots`._
+The sysctl family is measured clear: sysctl_net_ipv4 24 → 6 E0007
+(the remainder is `proc_tcp_fastopen_key`, the atomics family — the
+next mechanism), mptcp/ctrl 12 → 0; sysctl_net_core's 7 rows are
+other mechanisms (a loop-carried maybe-alloc and a tagged-pointer
+publish) and stay. Two boundaries the machinery needed beyond the
+first cut, both now pinned by fixtures: a field overlaps only within
+its own struct (the scalar `alloca` beside `tbl` and calls over another
+struct's address are not writes to `tbl`'s fields), and calls over
+struct addresses collect after the stores so a call before the first
+store is still recorded. The measurement on all four scans is in the
+work-log entry for 2026-12-24. Ordered after it by impact over effort: plain atomics, the
 post-free publish (`rps.c`), container teardown, the DEBUG_LIST guard,
 the loop-backedge null test, tagged fields. The either-or correlated-phi
 family stays a separate deferred item. Original text below.
