@@ -21,7 +21,7 @@ with a reason.
 | K2c  | same-module frees hop (`destroy` → inner free)                | todo        | —                          | —   | decide after K2b; may stay a harness-rules concern                        |
 | K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-review   | `kernel-field-flag`        | #7  | fix + tests; 12 fixture rows in xtcp2                                     |
 | K4   | W0001 only when the synthesized pointer is dereferenced       | in-review   | `kernel-w0001-deref`       | #9  | `Severity::Note`; W0001 split measured on all 4 scans                     |
-| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-progress | `kernel-stack-field-slots` | —   | reproducers collected; sysctl family (≈43 rows) first; see 2026-12-24 log |
+| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-review   | `kernel-stack-field-slots` | #10  | first PR: sysctl family measured clear (44 E0007 rows); see 2026-12-24 log |
 | K6   | E0003/E0004/E0006 aggregate idioms                            | todo        | —                          | —   | reconcile against `feat/c-ownership-refinements` first                    |
 | S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo        | —                          | —   | after K1–K3                                                               |
 | S3   | clippy in CI                                                  | todo        | —                          | —   | any time                                                                  |
@@ -106,6 +106,77 @@ K2b branch: 1740 findings, 211 E0007, 1041 W0001 — byte-identical before and
 after K2b.
 
 ## Work log
+
+### 2026-12-24 — K5's first PR implemented on `kernel-stack-field-slots`
+
+The sysctl family (mechanism 8) as two commits: the position-aware
+call guard (`d981107` — a call over a slot's address blocks a load
+only when it can execute before it: same block only at an earlier
+position, and cross-block only on a path that need not pass the
+store's block, since the store overwrote whatever the callee wrote),
+then the stack-struct-field slots (`89a2c4b`). A field is keyed on
+`<alloca>#<idx>,<idx>,…` — constant `getelementptr` indices walked from
+a non-`ptr` alloca through pointer bit casts — so every per-statement
+re-materialized address of the field is one slot; a field with two
+stored pointers, or a non-pointer store covering its bytes, is
+ambiguous and not followed (the plain-slot rule); a call over the
+whole struct marks every field of that struct. `slot_load_names_last_store`
+is generic over the key, so field slots and plain slots share every
+guard.
+
+- **Two boundaries the first cut got wrong, both found by the xtcp2
+  `cases.c` row, both now fixture-pinned**
+  (`tests/ir/field-slots.ll`, 9 functions, 4 expected rows): a field
+  overlaps only within its own struct — the `store i32 0` that
+  initializes a plain scalar `alloca` beside the struct (the kernel
+  handlers' `pos` counter) made `tbl.data` opaque, because the
+  whole-struct key's empty path prefix-matched every path of every
+  struct; and a call over another struct's address marked this
+  struct's fields the same way. Calls over struct addresses also
+  collect after the stores now, so a call that runs before the first
+  store — the entry `memset` — is still recorded (a one-pass
+  collection keyed on store-seen fields dropped it).
+- **Measured, honestly, against a `def8d2b` baseline worktree build**
+  (same DBs, rules, PATH per scan; `/tmp/{nl3,nlb,nfs3,ipr3}-k5-{base,new}`):
+  netlink canonical E0007 **129 → 115**, `net/`+`drivers/net/` **180 → 148**
+  (sysctl_net_ipv4 18 + mptcp/ctrl 12 + `gred_change` 2 — the guard
+  half: `prealloc`'s two kzalloc-arm stores, with `gred_change_vq(&prealloc)`
+  unable to reach the `kfree` without passing them, so the reload
+  names the last store; both real paths are leak-free, the callee
+  takes the allocation or the error label frees it), NFS **211 → 199**
+  (12 rows of the same stack-struct mechanism in the RPC arg structs —
+  `nfs3_proc_link`'s `res.fattr = nfs_alloc_fattr()` …
+  `nfs_free_fattr(res.fattr)` read and verified), iproute2 byte-identical
+  (54 → 54). The `proc_tcp_fastopen_key` six stay (mechanism 4, atomics),
+  and `sysctl_net_core`'s seven stay — `flow_limit_cpu_sysctl` is a
+  loop-carried maybe-alloc (mechanism 3) and `rps_sock_flow_sysctl`
+  publishes a tagged pointer (mechanism 9-adjacent), read at source:
+  not mechanism 8.
+- **Eight new rows in NFS, both sites root-caused to known deferred
+  families**: `write_filehandle` E0003+E0006 — the guard makes the
+  `dname` load name the parameter, so the real alias of `dname` and
+  `path` (both read-only pointers into one buffer, handed to a
+  tracepoint) is reported — the K6 two-args-one-buffer idiom,
+  invisible while loads after calls named nothing;
+  `nfsd4_list_rec_dir` E0008 ×6 — the field identity makes the stack
+  `list_head ctx.names`'s loads name the init stores, so the
+  `list_for_each_entry_safe` walk reports maybe-freed at the merge —
+  the same `include/linux/list.h` family as the E0005 backlink.
+  Both are recorded as leads in the findings note; neither is this
+  PR's shape to fix.
+- Fixtures: `field-slots.ll` (9 functions — rematerialized addresses,
+  the entry memset, the sibling `i32` field, a whole-struct call
+  before/after the load, two stored pointers, the other-alloca and
+  other-struct boundaries, the whole-struct `i64` store) and
+  `field_slots`; verified to pin — 8 rows on the parent, 4 on the
+  branch. The C probe `/tmp/k5-probe/sysctl.c` stays a fused negative
+  (0 both ways). xtcp2's kernel fixture gains two rows
+  (`sysctl_table_handoff` clean — it needed the fill callee reading
+  `tbl.data` before `proc_dostring`, mirroring the kernel, and it is
+  what caught the two boundary bugs — and `sysctl_table_leak` E0007):
+  14 rows, all PASS. 62 tests; `nix fmt`, `nix flake check` green;
+  regressions and the probe matrix unchanged (xps 0, xps2 0, rps 1,
+  sysctl 0).
 
 ### 2026-12-24 — K5 investigated on `kernel-stack-field-slots`
 
