@@ -267,8 +267,14 @@ effort: ~~the post-free publish (`rps.c`)~~ **done in #12**
 (`kernel-postfree-publish`: the freed path feeds the merge `phi` NULL,
 so the hand-off is judged through the `phi`'s entry — and only while
 the root's own register goes quiet after it, keeping the stale-alias
-rows — 2 E0007 rows measured, zero new), then container teardown,
-the DEBUG_LIST guard, the loop-backedge null test, tagged fields, the
+rows — 2 E0007 rows measured, zero new), then ~~container
+teardown~~ **done** in #13 (`kernel-container-teardown`: field identity
+for the heap phis a container's children are — the `addrspace(N)` field
+load and its NULL guard parse, the join keeps an entry while its definer
+dominates the load, and a freed parent or an unknown free clobbers the
+fields of a captured object instead of wiping them — 3 witnesses cleared,
+the NFS −61 removed, zero new rows on all four scans), then the
+DEBUG_LIST guard, the loop-backedge null test, tagged fields, the
 `proc_do*` field-stability fact for `proc_tcp_fastopen_key`. The
 either-or correlated-phi family stays a separate deferred item.
 Original text below.

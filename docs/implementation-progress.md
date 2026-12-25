@@ -107,6 +107,86 @@ after K2b.
 
 ## Work log
 
+### 2026-12-24 — K5's fourth PR on `kernel-container-teardown`
+
+Mechanism 7 (container teardown: the err-path free of a parent or of a
+loaded field must release what this function put in the parent). The
+witnesses: `tcf_idr_create` (6 rows: the action's `tcf_t`, freelist and
+stats children are heap phis of the `kzalloc_obj` arms — the machinery
+never gave them field identity), `net_devmem_bind_dmabuf` (6 rows:
+freelist and `tx_vec` freed through the field loads the same registers
+store into), and `alloc_netdev_mqs` (2 rows: the percpu `dev->pcpu_refcnt`
+child, freed through a `ptr addrspace(256)` field load).
+
+The fixes, each trace-verified on the witness files: `parse_load` and
+`parse_ptr_null_cmp` take the `ptr addrspace(N)` qualifier (percpu field
+loads and their NULL guards — the plain-load recurrence on an addrspace
+operand stopped the earlier round at the devmem boundary); a `phi` all
+of whose arms this one statement allocated is a _heap phi_ with field
+identity — the field map, the store gate and `may_write` all accept it
+(`one_statement_phis()`, same `!dbg` no longer required); the join keeps
+a field entry while the defining register dominates the load (the `%.0455`
+brand and its freelist survive the direct/aborted branches, `entry_values()`);
+and frees are scoped, never wiped: a frees-rule callee with a foreign
+argument may name any _captured_ object, whose fields are only maybe gone
+(clobber, like a clobbering call), and a store through a foreign pointer
+clobbers the fields of the captured object it may name — the object whose
+address never left cannot be written that way at all. Two rewrite-adjacent
+pieces: `may_overlap` is root-first (a nested member store no longer
+clobbers the sibling field `[[0,15]]` of the same struct), and the E0007
+lattice gets a fresh-test shape from the field slots: the C guard after
+`parent->field = alloc()` reads the field back (the pre-pass
+`field_key`/`followed_slots` copies make the load name the stored heap
+phi), so the take the `kfree(parent)` path leaves the child `Null` —
+the allocation failed there, nothing leaked (nfs_alloc_server's io_stats,
+svc_export_alloc's ex_stats, rpcrdma_regbuf_alloc_node's rg_data).
+
+- **Measured** against the `556de63` baseline worktree and #12's
+  `/tmp/{nl3,nlb,nfs3,ipr3}-k7-new`: the code alone **113 → 97** netlink
+  canonical, **138 → 121** net broad, **198 → 137** NFS, **54 → 54**
+  iproute2 — **zero new rows on all four scans**. Removed: `mptcp_mib_alloc`,
+  `netdev_core_stats_alloc`, `metadata_dst_alloc_percpu`, `qdisc_alloc`
+  (%403/%424), `net_devmem_bind_dmabuf` ×6, `vxlan_vni_alloc`, and (net
+  broad only) `udp_pernet_table_alloc`.
+- The **NFS −61** is the same field-identity family at scale, not a second
+  mechanism — spot-verified three of the removed functions against the
+  kernel source (the `kfree(parent)` on a path where the guard just
+  proved the child allocation failed); also covered:
+  the join keeping a stored field while its defining register dominates.
+- **Rules fact** (xtcp2 side): `free_percpu` frees parameter 0. Without it
+  the code-only build's escape-on-call approximation — not this PR's
+  modeling — had cleared two rows by accident; with it the frees take the
+  guided semantics, giving the final state (code + rule): **nl3 85, nlb
+  109, NFS 137 identical rows, iproute2 54** — all-time net-link 115 → 85
+  and net 140 → 109, **zero new rows against the #11 tip baseline on all
+  four**. The rule turns the failed-swap class (netdev_core_stats_alloc
+  2, mptcp_mib_alloc 2 — the `if (p && cmpxchg(&f, NULL, p)) free_percpu(p)`
+  shape) back into visible rows: the deferred mechanism-2
+  (either-or correlated phis) had hidden them by that same escape accident,
+  not by a rule; both rows are base-present, documented, deferred. The
+  kernel harness commit carries the free-side fact and its fixture
+  (20 rows: the 18 plus `percpu_freed` clean / `percpu_leak` E0007);
+  `nfs.json` carries the same row (measured row-identical on the NFS
+  corpus — the two in-scope callers sit on paths the E0007 rows never
+  covered).
+- Fixtures: `heap_field_reload_table` gains the four shapes: a nested
+  member store must not clobber the sibling field (clean), an
+  addrspace-qualified NULL guard reloads the stored phi (clean), a
+  storing-def path keeps the field through the join (clean), and two
+  paths storing different registers name nothing after the join — the
+  load follows neither, so the uncaptured object's children leak (2
+  E0007, the join's honest boundary). The unknown-store row splits by
+  capture: an uncaptured object's fields survive a store this function
+  cannot name (clean), a captured object's are clobber-marked (clean). 64
+  tests, `nix fmt`, `nix flake check`, regressions clean.
+- Probes (`/tmp/k5-probe`, base worktree vs new binary): `childfield-as`
+  1 → 0 and `cf-loadas` 1 → 0 (the two mechanism-7 shapes, freed through
+  `libir_free` so no rule is involved); `rps.ll`/`rps.ssa.ll` 1 → 0 and
+  `xtc.ssa` 2 E0007 → 1 (`postfree_publish`'s row — #12's shapes, the
+  base predates it, no regression); `rps.o0` stays 1 (the slot-held-two-
+  values boundary), `plain`/`childfield` 1 = 1, `cf-storeas` 0 = 0,
+  `v8`/`v9` 2 = 2 (E0007+E0008), `uaf` 2 = 2 (E0002) — unchanged.
+
 ### 2026-12-24 — K5's third PR on `kernel-postfree-publish`
 
 Mechanism 1 (the post-free publish, `rps.c`'s

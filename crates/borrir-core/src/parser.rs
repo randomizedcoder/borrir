@@ -432,7 +432,7 @@ fn parse_param(part: &str, anon_idx: &mut usize, line: usize, raw: &str) -> Para
 fn parse_attrs_from_text(text: &str) -> PtrAttrs {
     let mut attrs = PtrAttrs::default();
     let tokens = tokenize_preserving_quotes(text);
-    for tok in &tokens {
+    for tok in tokens.iter() {
         match tok.as_str() {
             "noalias" => attrs.noalias = true,
             "readonly" | "readnone" => attrs.readonly = true,
@@ -674,13 +674,14 @@ fn split_assignment(s: &str) -> (Option<String>, &str) {
 fn parse_load(rhs: &str) -> InstKind {
     // load [atomic] [volatile] <ty>, ptr <pointer>[, align N]
     let parts = split_top_level(rhs, ',');
+    // The type may be address-space qualified (`ptr addrspace(256)`, the
+    // kernel's percpu pointers), so any token naming a pointer type counts —
+    // the same test `parse_store` and `parse_select` apply to theirs.
     let loads_ptr = parts
         .first()
         .map(|p| {
-            let toks: Vec<&str> = p.split_whitespace().collect();
-            toks.last()
-                .map(|t| *t == "ptr" || t.ends_with('*'))
-                .unwrap_or(false)
+            p.split_whitespace()
+                .any(|t| t == "ptr" || t.ends_with('*') || t.starts_with("ptr("))
         })
         .unwrap_or(false);
     let ptr = parts
@@ -1165,7 +1166,18 @@ fn parse_ptr_null_cmp(rhs: &str) -> Option<InstKind> {
     } else {
         (false, rest.strip_prefix("ne ")?)
     };
-    let rest = rest.trim_start().strip_prefix("ptr ")?;
+    let rest = rest.trim_start();
+    // `ptr` or `ptr addrspace(N)` — kernel percpu pointers carry the
+    // address space on the compared type.
+    let rest = rest.strip_prefix("ptr")?;
+    let rest = if let Some(after) = rest.strip_prefix(" addrspace(") {
+        after
+            .find(')')
+            .map(|i| after[i + 1..].trim_start())
+            .unwrap_or(after)
+    } else {
+        rest.trim_start()
+    };
     let ops: Vec<&str> = rest.split(',').map(str::trim).collect();
     let ptr = match ops.as_slice() {
         [a, "null"] if a.starts_with('%') => a,

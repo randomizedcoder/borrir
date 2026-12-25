@@ -3231,6 +3231,129 @@ entry:
                 expected: &[],
             },
             Case {
+                description: "a store to a nested member of one field leaves another field alone",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+declare i32 @init(ptr nocapture)
+declare void @register(ptr)
+declare void @tick()
+declare ptr @lookup()
+
+%struct.job = type { i32, ptr, i32, i32, ptr, i32, i32, %struct.sub, i32, i32, i32, i32, i32, i32, i32, ptr }
+%struct.sub = type { i64, i64, i64, i64 }
+
+define void @f() {
+entry:
+  %obj = call noalias ptr @malloc(i64 64)
+  %fld = getelementptr inbounds %struct.job, ptr %obj, i32 0, i32 15
+  %buf = call noalias ptr @malloc(i64 8)
+  store ptr %buf, ptr %fld
+  %outer = getelementptr inbounds %struct.job, ptr %obj, i32 0, i32 7
+  %inner = getelementptr inbounds %struct.sub, ptr %outer, i32 0, i32 1
+  store i64 0, ptr %inner
+  %l.p = getelementptr inbounds %struct.job, ptr %obj, i32 0, i32 15
+  %l = load ptr, ptr %l.p
+  call void @free(ptr %l)
+  call void @free(ptr %obj)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a NULL test of an address-space-qualified reload decides the stored allocation",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+declare i32 @init(ptr nocapture)
+declare void @register(ptr)
+declare void @tick()
+declare ptr @lookup()
+
+define void @f() {
+entry:
+  %obj = call noalias ptr @malloc(i64 64)
+  %fld = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  %buf = call noalias ptr @malloc(i64 8)
+  store ptr addrspace(256) %buf, ptr %fld
+  %l.p = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  %l = load ptr addrspace(256), ptr %l.p
+  %isnull = icmp eq ptr addrspace(256) %l, null
+  br i1 %isnull, label %out, label %use
+use:
+  call void @free(ptr %l)
+  br label %out
+out:
+  call void @free(ptr %obj)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a field stored only on the paths that define its register stays a known field",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+declare i32 @init(ptr nocapture)
+declare void @register(ptr)
+declare void @tick()
+declare ptr @lookup()
+
+define void @f(i1 %c) {
+entry:
+  %obj = call noalias ptr @malloc(i64 64)
+  br i1 %c, label %st, label %out
+st:
+  %buf = call noalias ptr @malloc(i64 8)
+  %fld = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  store ptr %buf, ptr %fld
+  br label %out
+out:
+  %l.p = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  %l = load ptr, ptr %l.p
+  call void @free(ptr %l)
+  call void @free(ptr %obj)
+  ret void
+}
+"#,
+                expected: &[],
+            },
+            Case {
+                description: "a field two paths store different registers in names nothing after the join",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+declare i32 @init(ptr nocapture)
+declare void @register(ptr)
+declare void @tick()
+declare ptr @lookup()
+
+define void @f(i1 %c) {
+entry:
+  %obj = call noalias ptr @malloc(i64 64)
+  %buf = call noalias ptr @malloc(i64 8)
+  %buf2 = call noalias ptr @malloc(i64 8)
+  %fld = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  br i1 %c, label %s1, label %s2
+s1:
+  store ptr %buf, ptr %fld
+  br label %out
+s2:
+  store ptr %buf2, ptr %fld
+  br label %out
+out:
+  %l.p = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  %l = load ptr, ptr %l.p
+  call void @free(ptr %l)
+  call void @free(ptr %obj)
+  ret void
+}
+"#,
+                expected: &["E0007", "E0007"],
+            },
+            Case {
                 description: "freeing only the object on the non-NULL path leaks the field",
                 ir: r#"
 declare noalias ptr @malloc(i64)
@@ -3469,7 +3592,7 @@ entry:
                 expected: &["E0007"],
             },
             Case {
-                description: "a store through an unknown pointer may overwrite the field",
+                description: "a store through a pointer this function cannot name overwrites no field of an object whose address never left it",
                 ir: r#"
 declare noalias ptr @malloc(i64)
 declare void @free(ptr)
@@ -3493,7 +3616,37 @@ entry:
   ret void
 }
 "#,
-                expected: &["E0007"],
+                expected: &[],
+            },
+            Case {
+                description: "a store through a pointer this function cannot name may overwrite the fields of a captured object",
+                ir: r#"
+declare noalias ptr @malloc(i64)
+declare void @free(ptr)
+declare i32 @init(ptr nocapture)
+declare void @register(ptr)
+declare void @tick()
+declare ptr @lookup()
+
+@g = global ptr null
+
+define void @f(i1 %c, i64 %i) {
+entry:
+  %obj = call noalias ptr @malloc(i64 64)
+  %fld = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  %buf = call noalias ptr @malloc(i64 8)
+  store ptr %buf, ptr %fld
+  store ptr %obj, ptr @g
+  %u = call ptr @lookup()
+  store i32 0, ptr %u
+  %l.p = getelementptr inbounds %struct.obj, ptr %obj, i32 0, i32 1
+  %l = load ptr, ptr %l.p
+  call void @free(ptr %l)
+  call void @free(ptr %obj)
+  ret void
+}
+"#,
+                expected: &[],
             },
             Case {
                 description: "an atomic write may overwrite the field",
