@@ -32,11 +32,15 @@ fields slots: E0007 netlink canonical 129 → 115, broad 180 → 148, NFS
 NFS RPC-arg-struct rows, and `gred_change`; eight new NFS rows appear
 in two already-tracked families (K6's two-args-one-buffer in
 `write_filehandle`, the `list.h` merge family in `nfsd4_list_rec_dir`).
-A third item — **K5's second PR** (`kernel-asm-elementtype-args`
-`556de63`, 2026-12-24) — fixes the asm operand-list parse
-(`elementtype(…)` used to cut the list short, so `--escape-on-call`
-never saw the `xchg` publish): E0007 broad 148 → 140, NFS 199 → 198,
-netlink canonical and iproute2 byte-identical, zero new rows.
+A third K-item moved a number — **K5's second PR**
+(`kernel-asm-elementtype-args` `556de63`, 2026-12-24) fixes the asm
+operand-list parse (`elementtype(…)` used to cut the list short, so
+`--escape-on-call` never saw the `xchg` publish): E0007 net broad
+148 → 140, NFS 199 → 198, netlink canonical and iproute2
+byte-identical, zero new rows. A fourth — **K5's third PR**
+(`kernel-postfree-publish`, 2026-12-24) judges the post-free publish
+through the `phi` it stores: E0007 netlink canonical 115 → 113, net
+broad 140 → 138, NFS and iproute2 byte-identical, zero new rows.
 Every K-item in
 [docs/kernel-checker-plan.md](../kernel-checker-plan.md) re-measures the
 affected scan against a baseline build of its parent tip; the deltas are in

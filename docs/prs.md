@@ -17,17 +17,18 @@ record's own statuses — [findings/README.md](findings/README.md).
 
 ## Summary
 
-| PR  | branch → base               | severity | fixes                                                                                                                         | rows (before → after)                                                                                                                                                  |
-| --- | --------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| #3  | `kernel-leak-shapes` → main | high     | three clang shapes on the leak check (E0007)                                                                                  | net/ipv4+6 E0007 461 → 147; NFS 905 → 241; netlink 441 → 131                                                                                                           |
-| #4  | `kernel-err-bands` → #3     | high     | error-band guards: an alloc that lands in an `IS_ERR`-style band is not a leak                                                | netlink canonical E0007 169 → 127                                                                                                                                      |
-| #5  | `kernel-slot-handoff` → #4  | medium   | a captured slot hands its contents off with the slot                                                                          | `rt6_insert_exception` 2 rows; iproute2 49 → 48; netlink byte-identical                                                                                                |
-| #6  | `kernel-frees-through` → #5 | medium   | a frees-rule argument frees what its memory holds (`destroy(&w)`)                                                             | probe clean; NFS byte-identical (real `rsi_free` needs K2c)                                                                                                            |
-| #7  | `kernel-field-flag` → #6    | medium   | two loads of one heap field are one flag; a writer between them retires it                                                    | broad `net/`+`drivers/net/` 4379 → 4377, E0007 182 → 180 — exactly the `udp_tunnel_nic_register` pair; netlink byte-identical                                          |
-| #8  | `findings-record` → #7      | docs     | the findings record: corpora, families, leads, six read notes                                                                 | —                                                                                                                                                                      |
-| #9  | `kernel-w0001-deref` → #7   | high     | W0001 demotes to a note unless the synthesized pointer is used for a memory access in the function (the new `Severity::Note`) | non-W0001 byte-identical on all four scans; W0001 splits — net broad 972 → 310 warnings + 707 notes, netlink 833 → 286 + 589, NFS 1041 → 459 + 604, iproute2 1 → 1 + 0 |
-| #10 | `kernel-stack-field-slots` → #9 | high | stack-struct fields are slots; the call guard over a slot's address is position-aware (sysctl family, mechanism 8) | E0007: netlink canonical 129 → 115, net broad 180 → 148, NFS 211 → 199, ipr unchanged — 44 cleared, +8 new NFS rows in two root-caused deferred families |
-| #11 | `kernel-asm-elementtype-args` → #10 | medium | the asm operand list opens after the constraint string — `elementtype(…)` operands used to cut the list short, so `--escape-on-call` never saw the `xchg` publish | E0007: net broad 148 → 140, NFS 199 → 198, canonical and ipr byte-identical — 9 cleared, zero new rows |
+| PR  | branch → base                       | severity | fixes                                                                                                                                                                                      | rows (before → after)                                                                                                                                                  |
+| --- | ----------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| #3  | `kernel-leak-shapes` → main         | high     | three clang shapes on the leak check (E0007)                                                                                                                                               | net/ipv4+6 E0007 461 → 147; NFS 905 → 241; netlink 441 → 131                                                                                                           |
+| #4  | `kernel-err-bands` → #3             | high     | error-band guards: an alloc that lands in an `IS_ERR`-style band is not a leak                                                                                                             | netlink canonical E0007 169 → 127                                                                                                                                      |
+| #5  | `kernel-slot-handoff` → #4          | medium   | a captured slot hands its contents off with the slot                                                                                                                                       | `rt6_insert_exception` 2 rows; iproute2 49 → 48; netlink byte-identical                                                                                                |
+| #6  | `kernel-frees-through` → #5         | medium   | a frees-rule argument frees what its memory holds (`destroy(&w)`)                                                                                                                          | probe clean; NFS byte-identical (real `rsi_free` needs K2c)                                                                                                            |
+| #7  | `kernel-field-flag` → #6            | medium   | two loads of one heap field are one flag; a writer between them retires it                                                                                                                 | broad `net/`+`drivers/net/` 4379 → 4377, E0007 182 → 180 — exactly the `udp_tunnel_nic_register` pair; netlink byte-identical                                          |
+| #8  | `findings-record` → #7              | docs     | the findings record: corpora, families, leads, six read notes                                                                                                                              | —                                                                                                                                                                      |
+| #9  | `kernel-w0001-deref` → #7           | high     | W0001 demotes to a note unless the synthesized pointer is used for a memory access in the function (the new `Severity::Note`)                                                              | non-W0001 byte-identical on all four scans; W0001 splits — net broad 972 → 310 warnings + 707 notes, netlink 833 → 286 + 589, NFS 1041 → 459 + 604, iproute2 1 → 1 + 0 |
+| #10 | `kernel-stack-field-slots` → #9     | high     | stack-struct fields are slots; the call guard over a slot's address is position-aware (sysctl family, mechanism 8)                                                                         | E0007: netlink canonical 129 → 115, net broad 180 → 148, NFS 211 → 199, ipr unchanged — 44 cleared, +8 new NFS rows in two root-caused deferred families               |
+| #11 | `kernel-asm-elementtype-args` → #10 | medium   | the asm operand list opens after the constraint string — `elementtype(…)` operands used to cut the list short, so `--escape-on-call` never saw the `xchg` publish                          | E0007: net broad 148 → 140, NFS 199 → 198, canonical and ipr byte-identical — 9 cleared, zero new rows                                                                 |
+| #12 | `kernel-postfree-publish` → #11     | medium   | the post-free publish is judged through the `phi` it stores (and only while the root's own register goes quiet after it); `null_tested_roots` accepts a null leaf fed by the freeing block | E0007: netlink canonical 115 → 113, net broad 140 → 138, NFS and ipr byte-identical — 2 cleared, zero new rows; the guarded-alias FP family pinned                     |
 
 ## #3 `kernel-leak-shapes` → main — high
 
@@ -240,7 +241,7 @@ operand is readonly — no aliasing, no mutation, no frees — so the other
 effects an arg could carry do not fire).
 
 The two surviving rows are not mechanism 4, read at source and IR after
-the fix: `netdev_core_stats_alloc`'s cmpxchg now *does* escape through
+the fix: `netdev_core_stats_alloc`'s cmpxchg now _does_ escape through
 the parsed operand, but the `if (p && cmpxchg(...)) free_percpu(p)`
 NULL guard's skip edge joins the publish edge and the lattice's
 `(Escaped, Live) → Live` keeps the row — reclassified to mechanism 2
@@ -259,6 +260,43 @@ shapes as C (`asm_xchg_publish` clean, `asm_cmpxchg_maybe` E0007; clang
 `memory_access_values` still does not seed asm operands — recorded as a
 W0001-demotion gap with no row in today's corpora.
 
+## #12 `kernel-postfree-publish` → #11 — medium
+
+Mechanism 1, the post-free publish: `netdev_rx_queue_set_rps_mask`
+(net-sysfs.c) kzallocs the fresh map, the empty-map arm frees it and
+nulls the local, and `rcu_assign_pointer(queue->rps_map, map)` publishes
+the merge `phi`. The freed path feeds the `phi` NULL, so the paths that
+put the root in it still own it — but `escape()` judged the hand-off by
+the root's own state (MaybeFreed after the join) and `null_tested_roots`
+refused the null test (its NULL leaf fed from a block reachable after
+the allocation — the freeing block). Three changes: `escape()` judges
+through `state_through(val, root)` (the kernel's publish reaches it
+through the `ptrtoint`/`inttoptr` round trip #11's copy chain follows);
+the **quiet gate** — the hand-off speaks for the root only while the
+root's own register and its non-`phi` copies go quiet after it; and
+`null_tested_roots` accepts a NULL leaf fed by the block that frees the
+root, plus a first-tuple freshness fix (the tested `phi` is fresh at a
+test in its own block when that block is not the allocating one —
+`merged-null`'s 7 pins all hold).
+
+The quiet gate came from a probe built to test the change: without it,
+`free(map); map = NULL; publish; *alias` — a genuine UAF through the
+stale alias on the freed path — went from 2 rows to 0. With it that
+shape keeps E0008+E0007, and the guarded variant keeps 2 rows too: a
+**pinned FP family** (the use is live-path only, but liveness is
+path-insensitive). Measured against a `556de63` baseline worktree
+(`/tmp/{nl3,nlb,nfs3,ipr3}-k7-{base,new}`): E0007 netlink canonical
+**115 → 113**, net broad **140 → 138**; NFS and iproute2 byte-identical;
+zero new rows on all four scans. The "igmp share unverified" from the
+inventory is resolved: `sf_setstate`'s 6 rows are not this mechanism.
+Fixtures: `tests/ir/postfree-publish.ll` (publish clean, stale-alias and
+guarded-alias both 2 rows) + `postfree_publish`, verified to pin (the
+parent reports the publish as an E0007 the test does not expect); xtcp2
+gains `postfree_publish` (clean) and `postfree_stale_alias` (E0007+
+E0008): 18 rows PASS, pin verified against the parent binary. 64 tests;
+probes: only `rps.ssa` moved (1 → 0 — the mechanism-1 pin); `rps.o0`
+stays 1 (the slot-held-two-values boundary).
+
 ## Drafts
 
 - **#1 `fix/heap-field-reload`** (3 commits): follow a pointer through
@@ -273,9 +311,9 @@ W0001-demotion gap with no row in today's corpora.
 
 ## Gates (every PR in the stack)
 
-`cargo test --workspace` green (63 tests at #11), `nix fmt`,
+`cargo test --workspace` green (64 tests at #12), `nix fmt`,
 `nix flake check`, `examples/regressions` clean with default options,
-the xtcp2 selftests (kernel 16 rows, iproute2 12 rows), the probes
+the xtcp2 selftests (kernel 18 rows, iproute2 12 rows), the probes
 matrix re-verified (controls unchanged), and before/after scans with
 baseline worktree builds of the parent commit. Clippy is broken in
 the toolchain for base and branches alike (`check-cfg` needs
