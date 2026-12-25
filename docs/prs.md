@@ -27,6 +27,7 @@ record's own statuses — [findings/README.md](findings/README.md).
 | #8  | `findings-record` → #7      | docs     | the findings record: corpora, families, leads, six read notes                                                                 | —                                                                                                                                                                      |
 | #9  | `kernel-w0001-deref` → #7   | high     | W0001 demotes to a note unless the synthesized pointer is used for a memory access in the function (the new `Severity::Note`) | non-W0001 byte-identical on all four scans; W0001 splits — net broad 972 → 310 warnings + 707 notes, netlink 833 → 286 + 589, NFS 1041 → 459 + 604, iproute2 1 → 1 + 0 |
 | #10 | `kernel-stack-field-slots` → #9 | high | stack-struct fields are slots; the call guard over a slot's address is position-aware (sysctl family, mechanism 8) | E0007: netlink canonical 129 → 115, net broad 180 → 148, NFS 211 → 199, ipr unchanged — 44 cleared, +8 new NFS rows in two root-caused deferred families |
+| #11 | `kernel-asm-elementtype-args` → #10 | medium | the asm operand list opens after the constraint string — `elementtype(…)` operands used to cut the list short, so `--escape-on-call` never saw the `xchg` publish | E0007: net broad 148 → 140, NFS 199 → 198, canonical and ipr byte-identical — 9 cleared, zero new rows |
 
 ## #3 `kernel-leak-shapes` → main — high
 
@@ -212,6 +213,52 @@ fields) — fixed and pinned in `tests/ir/field-slots.ll` (9 functions,
 4 expected rows; 8 rows on the parent). 62 tests, xtcp2 kernel 14
 rows, probes and regressions unchanged.
 
+## #11 `kernel-asm-elementtype-args` → #10 — medium
+
+K5's mechanism 4 (the atomics publish) was a **parser bug**. The
+kernel's `xchg()`/`cmpxchg()` lower to inline assembly on x86 — not
+`atomicrmw` — and the operand lists carry `elementtype(…)`:
+`tcp_fastopen_reset_cipher`'s `"xchgq ${0:q}, $1", "=r,=*m,0,*m,~…"
+(ptr elementtype(ptr) %316, ptr %.0204, ptr elementtype(ptr) %316)`.
+`parse_asm_call` found the argument list by taking the last `(` outside
+quotes; with `elementtype(…)` that lands inside the last one, the list
+never parsed, and no operand reached the checker — so `--escape-on-call`'s
+readonly-and-may-capture hand-off could not see the publish (a minimal
+xchg probe is clean under the flag once the args parse; the pre-fix
+binary reports it). The fix takes the opener as the first `(` after the
+template and constraint strings close.
+
+Measured against a `5176901` baseline worktree build
+(`/tmp/{nl3,nlb,nfs3,ipr3}-k6-{base,new}`): net broad E0007 **148 → 140**
+(`tcp_fastopen_reset_cipher` 6 plus `cipso_v4_req_setattr` 2 — the same
+`unrcu_pointer(xchg(&req_inet->ireq_opt, opt))` publish, old freed by
+`kfree_rcu`, failure label frees both — read and verified), NFS
+**199 → 198** (`nfs_netns_identifier_store`'s `kmemdup_nul` published by
+`xchg(&c->identifier, p)` — read and verified); netlink canonical and
+iproute2 byte-identical; **zero new rows on all four scans** (an asm
+operand is readonly — no aliasing, no mutation, no frees — so the other
+effects an arg could carry do not fire).
+
+The two surviving rows are not mechanism 4, read at source and IR after
+the fix: `netdev_core_stats_alloc`'s cmpxchg now *does* escape through
+the parsed operand, but the `if (p && cmpxchg(...)) free_percpu(p)`
+NULL guard's skip edge joins the publish edge and the lattice's
+`(Escaped, Live) → Live` keeps the row — reclassified to mechanism 2
+(either-or). And the earlier claim that `proc_tcp_fastopen_key`'s 6 were
+the atomics shape was wrong: read in IR they are mechanism 8's residue
+(the `kfree` reload blocked by the whole-struct `proc_dostring(&tbl)`
+call, the `snprintf` escapes maybe-path) — the named-callee `proc_do*`
+fact the mechanism-8 errata removed is what this one function needs.
+Both corrections are recorded in the container-family note. Fixtures:
+`tests/ir/asm-elementtype.ll` (the unconditional publish clean under the
+flag, the cmpxchg-maybe row staying, a register-only paren-free control —
+a paren-free `*m` control cannot be written, LLVM requires `elementtype`
+on indirect constraints) + `asm_elementtype`; xtcp2 gains the same two
+shapes as C (`asm_xchg_publish` clean, `asm_cmpxchg_maybe` E0007; clang
+22 emits the kernel's exact constraint shapes): 16 rows PASS. 63 tests;
+`memory_access_values` still does not seed asm operands — recorded as a
+W0001-demotion gap with no row in today's corpora.
+
 ## Drafts
 
 - **#1 `fix/heap-field-reload`** (3 commits): follow a pointer through
@@ -226,9 +273,9 @@ rows, probes and regressions unchanged.
 
 ## Gates (every PR in the stack)
 
-`cargo test --workspace` green (62 tests at #10), `nix fmt`,
+`cargo test --workspace` green (63 tests at #11), `nix fmt`,
 `nix flake check`, `examples/regressions` clean with default options,
-the xtcp2 selftests (kernel 14 rows, iproute2 12 rows), the probes
+the xtcp2 selftests (kernel 16 rows, iproute2 12 rows), the probes
 matrix re-verified (controls unchanged), and before/after scans with
 baseline worktree builds of the parent commit. Clippy is broken in
 the toolchain for base and branches alike (`check-cfg` needs

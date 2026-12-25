@@ -18,9 +18,9 @@ maybe-freed — the `rps.ll` there is the minimal pin.
 | # | mechanism | rows (net) | evidence | fix shape |
 | - | --------- | ---------- | -------- | --------- |
 | 1 | post-free publish: `escape()` only hands off Live/Contained roots, so a store-after-`free` leaves the root MaybeFreed; the post-free null (`map = NULL`) is refused by `null_tested_roots` (the null's defining block is not the freeing block) | net-sysfs rps 2; igmp share unverified | `rps.c` reproduces; `netdev_rx_queue_set_rps_mask` `%463/%937` `_kzalloc_noprof`, `%.0244` post-free phi | `escape()` judges ownership through `state_through` (the stored pointer's own state — the phi already restricts the root to Live on the publishing path, which is why no E0008 fires at the store today); `null_tested_roots` accepts a null leaf fed by the block that freed the root |
-| 2 | either-or / correlated phi pair: `join(Escaped, Freed) → MaybeFreed` reported as leak at ret | dev.c `bpf_xdp_link_attach` 2 | `%.060 = phi [%35,%48],[%57,%55]`, `bpf_link_prime` succeeds on one arm, kfree on prime-fail | the deferred either-or K-item (witnesses: rxq swap, lockd, bpf_xdp prime-fail) — **not** K5 |
+| 2 | either-or / correlated phi pair: `join(Escaped, Freed) → MaybeFreed` reported as leak at ret (and the publish-edge-vs-skip-edge form: `join(Escaped, Live) → Live` keeps a maybe-publish's skip edge live) | dev.c `bpf_xdp_link_attach` 2; dev.c `netdev_core_stats_alloc` 2 (**reclassified from 4** after #11); net-sysfs rps 2 | `%.060 = phi [%35,%48],[%57,%55]`, `bpf_link_prime` succeeds on one arm, kfree on prime-fail; core_stats' skip edge is the `p == NULL` arm of `if (p && cmpxchg(...)) free_percpu(p)` | the deferred either-or K-item (witnesses: rxq swap, lockd, bpf_xdp prime-fail, core_stats) — **not** K5 |
 | 3 | loop-carried maybe-alloc: the two inline arms of one `kzalloc` are CFG-reachable from each other through the loop backedge, so `other_value_after_alloc` refuses the null test and the unrefined Live edge wins the join | dev.c `__netif_set_xps_queue` 2 | `%.0224` loop-carried phi, null test `%198` at block 197 refused; out 400 escaped → join 401 live → ret 538 via pred 474 | same-statement arms count as one allocation for the reachability guard |
-| 4 | atomics publish: `cmpxchg`/`xchg` (and tagged-pointer `xchg`) stores are not modeled as hand-offs | dev.c core_stats 2; net-sysfs flow 4; tcp_fastopen.c 6 | `cmpxchg(&dev->core_stats, NULL, p)`; the tagged forms need the tag/provenance half too | atomicrmw = store for `memory_access_values`/escape; tagged variants later |
+| 4 | ~~atomics publish: `cmpxchg`/`xchg` stores are not modeled as hand-offs~~ **Resolved in #11 — it was a parser bug**: the kernel's `xchg()`/`cmpxchg()` lower to inline asm whose operand lists carry `elementtype(…)`, and `parse_asm_call` cut the list at the last `elementtype(` instead of the opener, so no operand reached the checker and `--escape-on-call` never saw the publish | **measured clear in #11: tcp_fastopen 6 + cipso_ipv4 2 + NFS sysfs 1** (dev.c's 2 reclassified to mechanism 2; net-sysfs tagged share is mechanism 6) | `tcp_fastopen_reset_cipher` `%342`, `cipso_v4_req_setattr`'s xchg, `nfs_netns_identifier_store`'s xchg | the opener is the first `(` after the template and constraint strings close — no new modeling; `memory_access_values` still does not seed an asm operand (an inttoptr used only as an asm `*m` operand would demote to a note — no such row in today's corpora, W0001 counts unchanged) |
 | 5 | `CONFIG_DEBUG_LIST` valid-guard edge: the publish is guarded by `__list_add_valid_or_report`'s opaque `i1` return, and the skip edge keeps the roots Live; join `(Live, Escaped) → Live` | cls_api `tcf_chain0_head_change_cb_add` 6 | block `%300`: `%305 = call i1 @__list_add_valid_or_report`, `%312 = and(true, %305)`, br → `%314` (the four list_add stores) / `%313` (skip); VIEW-TRACE blk=363: pred=286 all `null`, pred=362 all `live` | a rules fact that the valid-or-report callee returns true, or treat the `and(true, …)` guard as always-taken |
 | 6 | integer-typed container field: the published pointer rides an integer field (tagged pointer), so provenance dies | em_text 6 | em_textdata maps | K6-adjacent; provenance half first |
 | 7 | contained child vs freed parent: the error path frees the parent object while the child root is Contained in it; Contained reports at ret | devmem 6, act_api 6, dev.c `alloc_netdev_mqs` 2 | the child rides in the container; the free-of-parent frees both in reality | the frees-through composition: a parent free releases its Contained children |
@@ -134,10 +134,11 @@ and PATH per scan (`/tmp/{nl3,nlb,nfs3,ipr3}-k5-{base,new}`):
 
 - netlink canonical E0007 **129 → 115**; `net/`+`drivers/net/`
   **180 → 148** — sysctl_net_ipv4 18 (the three handlers; fastopen's
-  6 stay, the atomics shape), mptcp/ctrl 12, and `gred_change` 2
-  (unplanned, via the guard half: `prealloc`'s two kzalloc-arm
-  stores, `gred_change_vq(&prealloc)` cannot reach the `kfree`
-  without passing them — sound, both real paths leak-free).
+  6 stay — corrected in the mechanism-4 read below: **not** the
+  atomics shape, but mechanism 8's own residue), mptcp/ctrl 12, and
+  `gred_change` 2 (unplanned, via the guard half: `prealloc`'s two
+  kzalloc-arm stores, `gred_change_vq(&prealloc)` cannot reach the
+  `kfree` without passing them — sound, both real paths leak-free).
 - NFS **211 → 199**: 12 rows of the same stack-struct mechanism in
   the RPC arg structs (`nfs3_proc_link`'s
   `res.fattr = nfs_alloc_fattr()` … `nfs_free_fattr(res.fattr)`,
@@ -172,6 +173,37 @@ Eight new rows in NFS, both sites root-caused and left as leads
   init stores, so the `list_for_each_entry_safe` walk reports
   maybe-freed at the merge — the same `include/linux/list.h` family
   as the E0005 backlink (K5's deferred sibling).
+
+## Measured clear, part 2 (2026-12-24, after `kernel-asm-elementtype-args` #11)
+
+Mechanism 4 resolved as a **parser bug**: the kernel's `xchg()`/
+`cmpxchg()` lower to inline assembly (not `atomicrmw`) whose operand
+lists carry `elementtype(…)`, and `parse_asm_call` cut the list at the
+last `elementtype(` instead of the opener — no operand reached the
+checker, so `--escape-on-call` never saw the publish. Taking the opener
+as the first `(` after the template and constraint strings close
+cleared, with no new modeling: net broad E0007 **148 → 140**
+(`tcp_fastopen_reset_cipher` 6, `cipso_v4_req_setattr` 2 — the same
+`unrcu_pointer(xchg(&req_inet->ireq_opt, opt))` publish, read and
+verified), NFS **199 → 198** (`nfs_netns_identifier_store`'s `kmemdup_nul`
+published by `xchg(&c->identifier, p)`, read and verified); netlink
+canonical and iproute2 byte-identical; zero new rows on all four scans.
+
+Two reclassifications from that read, both corrections to this note:
+
+- `netdev_core_stats_alloc`'s 2 rows move to **mechanism 2**: after the
+  fix the escape fires through the parsed operand, but the
+  `if (p && cmpxchg(...)) free_percpu(p)` NULL guard's skip edge joins
+  the publish edge and `join(Escaped, Live) → Live` keeps the row.
+- `proc_tcp_fastopen_key`'s 6 rows (left standing by #10) are **not**
+  the atomics shape — they are mechanism 8's own residue: the only
+  always-taken hand-off would be the `kfree` reload, which the
+  whole-struct `proc_dostring(&tbl)` call blocks (it may rewrite the
+  field), and the `snprintf(tbl.data+off)` escapes are maybe-path (the
+  loop's iteration count is opaque). Clearing this one function needs
+  the named-callee `proc_do*` field-stability fact the errata above
+  removed for the other three — or the mechanism-2 maybe-escape
+  refinement.
 
 ## What I may have wrong
 
