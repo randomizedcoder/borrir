@@ -46,6 +46,23 @@ fn slot_call_order() {
     );
 }
 
+/// A stack-struct field is a slot keyed on the `alloca` and the constant
+/// index path, so a fresh `getelementptr` per statement addresses the same
+/// field; the call, ambiguity, and opaque-store guards match the plain-slot
+/// ones.
+#[test]
+fn field_slots() {
+    check_fixture(
+        include_str!("ir/field-slots.ll"),
+        &[
+            ("@field_slot_struct_call_between", "E0007"),
+            ("@field_slot_two_stored", "E0007"),
+            ("@field_slot_two_stored", "E0007"),
+            ("@field_slot_whole_struct_int_store", "E0007"),
+        ],
+    );
+}
+
 #[test]
 fn pointer_copies() {
     check_fixture(
