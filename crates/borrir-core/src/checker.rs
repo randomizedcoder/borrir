@@ -1609,6 +1609,7 @@ impl<'a> Analysis<'a> {
             .collect();
         let mut null_tests: HashMap<String, (Vec<String>, bool)> = HashMap::new();
         let mut realloc_links: HashMap<String, String> = HashMap::new();
+        let doms = dominators(&succs);
         for blk in &func.blocks {
             for inst in &blk.instructions {
                 let Some(res) = &inst.result else { continue };
@@ -1624,6 +1625,7 @@ impl<'a> Analysis<'a> {
                             &blk.label,
                             &copies,
                             &frees_root_in,
+                            &doms,
                         ) {
                             null_tests.insert(res.clone(), (tested_roots, *eq));
                         }
@@ -1640,6 +1642,7 @@ impl<'a> Analysis<'a> {
                                 &blk.label,
                                 &copies,
                                 &frees_root_in,
+                                &doms,
                             ) {
                                 null_tests.insert(res.clone(), (tested_roots, err_when_true));
                             }
@@ -1786,7 +1789,7 @@ impl<'a> Analysis<'a> {
                         &mut edge_state,
                     );
                     let merged = match &in_states[si] {
-                        None => edge_state,
+                        None => edge_state.clone(),
                         Some(existing) => join_state_maps(existing, &edge_state),
                     };
                     if in_states[si].as_ref() != Some(&merged) {
@@ -3330,30 +3333,33 @@ struct Address<'a> {
 }
 
 impl Address<'_> {
-    /// Whether an access to `self` can touch the field at `path` of the same root. Only two
-    /// members of one struct, or two elements of one pointer array, are known to be apart:
-    /// different types can put the same index at different offsets, and an access at a byte
-    /// offset can be wider than the distance to the next one.
+    /// Whether an access to `self` can touch the field at `path` of the same root. Compare
+    /// the paths from the root: the first step where both name a member of the same struct
+    /// but a different one puts the two places in different members, apart. A step that
+    /// cannot be read as a member index (an element of an array of unknown width, or a
+    /// third index into a member) hides the offset, so nothing is known then, and a path
+    /// that ends where the other continues steps inside that member's place.
     fn may_overlap(&self, path: &[GepStep]) -> bool {
-        let Some(own) = &self.path else { return true };
-        let (Some((own_last, own_outer)), Some((last, outer))) =
-            (own.split_last(), path.split_last())
-        else {
+        let Some(own) = &self.path else {
             return true;
         };
-        let (ty, indices) = own_last;
-        // A third index steps into the member, which may be an array of bytes.
-        let steps_by_member = match indices.len() {
-            1 => *ty == "ptr",
-            2 => ty.starts_with('%') || ty.starts_with('{'),
-            _ => false,
-        };
-        let apart = own_outer == outer
-            && *ty == last.0
-            && steps_by_member
-            && indices.len() == last.1.len()
-            && *indices != last.1;
-        !apart
+        for ((own_ty, own_idx), (ty, idx)) in own.iter().zip(path.iter()) {
+            if own_ty != ty || own_idx.len() != idx.len() {
+                return true;
+            }
+            let steps_by_member = match idx.len() {
+                1 => *ty == "ptr",
+                2 => ty.starts_with('%') || ty.starts_with('{'),
+                _ => false,
+            };
+            if !steps_by_member {
+                return true;
+            }
+            if own_idx != idx {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -3412,6 +3418,14 @@ struct HeapFields<'a, 'c> {
     copies: &'c HashMap<&'a str, &'a str>,
     /// The instruction that defines each register.
     defs: HashMap<&'a str, &'a InstKind>,
+    /// Pointer `phi`s that merge the inline arms of one allocation statement
+    /// (the kernel's `kzalloc`: its constant and fallback arms are one C
+    /// statement, one debug line, and exactly one arm runs). Such a `phi`
+    /// names that statement's object the way a root register does, so field
+    /// stores and loads through it share one identity.
+    heap_phis: HashSet<&'a str>,
+    /// The block each register is defined in.
+    def_block: HashMap<&'a str, usize>,
     /// Roots that can be reached through a pointer `address` does not resolve.
     captured: HashSet<&'a str>,
 }
@@ -3438,8 +3452,20 @@ impl<'a, 'c> HeapFields<'a, 'c> {
             opts,
             copies,
             defs,
+            heap_phis: HashSet::new(),
+            def_block: func
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(bi, b)| {
+                    b.instructions
+                        .iter()
+                        .filter_map(move |i| i.result.as_deref().map(|r| (r, bi)))
+                })
+                .collect(),
             captured: HashSet::new(),
         };
+        fields.heap_phis = fields.one_statement_phis();
 
         // Whether an object is captured does not depend on the program point: one that is
         // captured anywhere counts as captured everywhere.
@@ -3484,6 +3510,56 @@ impl<'a, 'c> HeapFields<'a, 'c> {
         fields
     }
 
+    /// The pointer `phi`s every arm of which is an allocation call's heap root, or
+    /// another such `phi`.
+    /// A `phi` that merged roots of different statements (the either-or
+    /// family) names a different object per execution of a different arm, and
+    /// a `phi` with a `null` or non-root arm names no single statement's
+    /// object; neither is a field-identity base.
+    fn one_statement_phis(&self) -> HashSet<&'a str> {
+        let mut out: HashSet<&'a str> = HashSet::new();
+        let phis: Vec<&'a str> = self
+            .defs
+            .iter()
+            .filter(|(_, k)| matches!(k, InstKind::Phi { is_ptr: true, .. }))
+            .map(|(r, _)| *r)
+            .collect();
+        // Fixpoint: a `phi` whose arms are all heap-alloc roots, or accepted `phi`s
+        // of them, is one allocation per execution — whichever arm's allocating call ran,
+        // the `phi` holds that call's fresh object, and the arms' allocation regions
+        // exclude one another, so exactly one of them owns. The kernel's `kzalloc`
+        // inline expands to several mutually exclusive allocation calls (profiling on
+        // or off, and the size classes), each with its own line, so a source-statement
+        // identity cannot be read from the `!dbg` nodes: the shape is the rule.
+        loop {
+            let mut grew = false;
+            for r in &phis {
+                if out.contains(r) {
+                    continue;
+                }
+                let Some(InstKind::Phi { incoming, .. }) = self.defs.get(r) else {
+                    continue;
+                };
+                let mut one_allocation = !incoming.is_empty();
+                for (v, _) in incoming {
+                    let v = copied_register(self.copies, v);
+                    if is_heap_root(self.roots, v) || out.contains(v) {
+                        continue;
+                    }
+                    one_allocation = false;
+                }
+                if one_allocation {
+                    out.insert(r);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        out
+    }
+
     /// The place `reg` points to, when `getelementptr`s, casts and exact copies lead from a root
     /// to `reg`. A pointer from a `phi`, a `select` or any other load does not resolve.
     fn address(&self, reg: &'a str) -> Option<Address<'a>> {
@@ -3518,6 +3594,15 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                     dst_is_ptr: true,
                     ..
                 } => cur = src,
+                // A `phi` merging one statement's allocation arms is that
+                // statement's object per execution, so it is the address's
+                // root the way a root register is.
+                InstKind::Phi { is_ptr: true, .. } if self.heap_phis.contains(cur) => {
+                    if let Some(p) = &mut path {
+                        p.reverse();
+                    }
+                    return Some(Address { root: cur, path });
+                }
                 _ => return None,
             }
         }
@@ -3529,6 +3614,11 @@ impl<'a, 'c> HeapFields<'a, 'c> {
     /// fields or marks them clobbered, so this ends.
     fn entry_values(&self, succs: &[Vec<usize>]) -> Vec<Option<FieldValues<'a>>> {
         let blocks = &self.func.blocks;
+        let dom = dominators(succs);
+        // Fields proven to hold two different registers across this block's incoming
+        // edges: never named past it, whatever later edges merge.
+        let mut mixed: Vec<HashSet<(&'a str, Vec<GepStep<'a>>)>> =
+            vec![HashSet::new(); blocks.len()];
         let mut in_values: Vec<Option<FieldValues<'a>>> = vec![None; blocks.len()];
         let mut worklist: VecDeque<usize> = VecDeque::new();
         if !blocks.is_empty() {
@@ -3544,14 +3634,47 @@ impl<'a, 'c> HeapFields<'a, 'c> {
             }
             for &si in &succs[bi] {
                 let mut merged = values.clone();
-                if let Some(existing) = &in_values[si] {
+                if let Some(existing) = in_values[si].clone() {
                     merged.retain(|field, val| match existing.get(field) {
                         Some(other) if other.stored == val.stored => {
                             val.clobbered |= other.clobbered;
                             true
                         }
-                        _ => false,
+                        Some(_) => {
+                            mixed[si].insert(field.clone());
+                            false
+                        }
+                        None => {
+                            // One edge stored the field and the others did not.
+                            // When the stored register's definition dominates the
+                            // join, a path reached it with the value alive and
+                            // still skipped the store — the field holds something
+                            // else there and must name nothing (a conditional
+                            // store stays a visible leak). When it does not (the
+                            // kernel's `if (cpustats)` guards a whole group of
+                            // allocations and stores), the paths that did not store
+                            // also never defined the value: the field is kept as
+                            // possibly replaced, so the paths that did store it
+                            // still hold it.
+                            !mixed[si].contains(field) && !self.def_dominates(val.stored, si, &dom)
+                        }
                     });
+                    for (field, other) in &existing {
+                        if merged.contains_key(field)
+                            || values.contains_key(field)
+                            || mixed[si].contains(field)
+                            || self.def_dominates(other.stored, si, &dom)
+                        {
+                            continue;
+                        }
+                        merged.insert(
+                            field.clone(),
+                            FieldValue {
+                                stored: other.stored,
+                                clobbered: true,
+                            },
+                        );
+                    }
                 }
                 if in_values[si].as_ref() != Some(&merged) {
                     in_values[si] = Some(merged);
@@ -3560,6 +3683,17 @@ impl<'a, 'c> HeapFields<'a, 'c> {
             }
         }
         in_values
+    }
+
+    /// Whether the register `stored`'s definition dominates the join block `si`: every
+    /// path there defined it, so a path that stored it into a field and one that skipped
+    /// the store can meet at `si` with the value alive on both. A global or a constant
+    /// has no definition site and counts as defined everywhere.
+    fn def_dominates(&self, stored: &str, si: usize, dom: &[HashSet<usize>]) -> bool {
+        match self.def_block.get(stored) {
+            Some(&db) => db == si || dom[si].contains(&db),
+            None => true,
+        }
     }
 
     /// Every load of a field this function stored a register in.
@@ -3586,8 +3720,11 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                         root,
                         path: Some(path),
                     }) = self.address(ptr)
-                    && let Some(val) = values.get(&(root, path))
                 {
+                    let Some(val) = values.get(&(root, path)) else {
+                        self.apply(inst, &mut values);
+                        continue;
+                    };
                     let found = if val.clobbered {
                         &mut loads.clobbered
                     } else {
@@ -3638,7 +3775,7 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                         let Some(path) = path.filter(|p| !p.is_empty()) else {
                             continue;
                         };
-                        if !is_heap_root(self.roots, root) {
+                        if !is_heap_root(self.roots, root) && !self.heap_phis.contains(root) {
                             continue;
                         }
                         if let Some(field) = values.get(&(root, path)) {
@@ -3666,7 +3803,18 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                 ptr,
             } => {
                 let Some(mut dest) = self.address(ptr) else {
-                    values.clear();
+                    // A store through a pointer that resolves to no object this
+                    // function knows cannot write an object whose address never
+                    // left the resolvable world — only a captured one (`obj->inner->x = v`
+                    // writes the foreign `inner`, or a captured `obj`'s fields; the
+                    // mem-alloc-profiling `current->alloc_tag = tag` writes a foreign
+                    // object). The fields it can reach are possibly replaced, the
+                    // same reading a clobbering call gets — not forgotten.
+                    for ((obj, _), value) in values.iter_mut() {
+                        if self.captured.contains(obj) {
+                            value.clobbered = true;
+                        }
+                    }
                     return;
                 };
 
@@ -3675,8 +3823,13 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                 if !fits_in_pointer(val_ty) {
                     dest.path = None;
                 }
-                if !is_heap_root(self.roots, dest.root) {
-                    values.retain(|(obj, _), _| !self.may_write(Some(dest.root), obj));
+                if !is_heap_root(self.roots, dest.root) && !self.heap_phis.contains(dest.root) {
+                    // A store through a foreign pointer writes that pointer's own
+                    // memory, and an object whose address escaped may be the one it
+                    // names: those fields are possibly replaced, the same reading a
+                    // clobbering call gets — not forgotten. An object whose address
+                    // never left this function cannot be written this way at all.
+                    self.clobber(Some(dest.root), values);
                     return;
                 }
                 values.retain(|(root, path), _| *root != dest.root || !dest.may_overlap(path));
@@ -3703,7 +3856,28 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                     let root = self.address(&arg.value).map(|a| a.root);
                     match effect {
                         ArgEffect::Free | ArgEffect::Move => {
-                            values.retain(|(obj, _), _| !self.may_write(root, obj));
+                            // A frees-rule callee frees its argument and writes nothing but
+                            // the freed object's own memory. The freed object's fields go
+                            // with it — the argument can also name what a field holds
+                            // (`kvfree(obj->buf)`), and then the freed object is the field's
+                            // contents, not the object the field lives in. A foreign or
+                            // unknown argument may name any captured object, whose fields
+                            // are then only maybe gone.
+                            let freed = match root {
+                                Some(r)
+                                    if is_heap_root(self.roots, r)
+                                        || self.heap_phis.contains(r) =>
+                                {
+                                    Some(r)
+                                }
+                                _ => self.field_contents(&arg.value, values),
+                            };
+                            match freed {
+                                Some(r) => {
+                                    values.retain(|(obj, _), _| *obj != r);
+                                }
+                                None => self.clobber(None, values),
+                            }
                         }
                         ArgEffect::Read if !*is_asm => {}
                         // `llvm.memset` and `llvm.memcpy` overwrite a field and release
@@ -3740,9 +3914,38 @@ impl<'a, 'c> HeapFields<'a, 'c> {
         }
     }
 
+    /// What the load `reg` reads out of a field: the register this function last
+    /// stored in it, when the load's address and the field's contents are known.
+    fn field_contents<'b>(&self, reg: &str, values: &'b FieldValues<'a>) -> Option<&'a str> {
+        let Some(InstKind::Load {
+            ptr,
+            loads_ptr: true,
+        }) = self.defs.get(reg)
+        else {
+            return None;
+        };
+        let Some(Address {
+            root,
+            path: Some(path),
+        }) = self.address(ptr)
+        else {
+            return None;
+        };
+        let path = path.clone();
+        let Some(v) = values.get(&(root, path.clone())) else {
+            return None;
+        };
+        Some(v.stored)
+    }
+
     /// Whether memory written through a pointer to `root` (`None`: one that does not resolve)
     /// can belong to the heap object `obj`.
     fn may_write(&self, root: Option<&str>, obj: &str) -> bool {
+        if self.heap_phis.contains(obj) {
+            // The statement's object a `phi` names: writable through the `phi`
+            // itself, or through anything once its pointer got out.
+            return root == Some(obj) || self.captured.contains(obj);
+        }
         match root.and_then(|r| self.roots.get(r)).map(|ri| ri.kind) {
             Some(RootKind::HeapAlloc) => root == Some(obj),
             Some(RootKind::StackAlloca) => false,
@@ -4604,6 +4807,7 @@ fn null_tested_roots(
     test_block: &str,
     copies: &HashMap<&str, &str>,
     frees_root_in: &HashMap<String, HashSet<usize>>,
+    doms: &[HashSet<usize>],
 ) -> Option<Vec<String>> {
     if is_heap_root(roots, ptr) {
         return Some(vec![ptr.to_string()]);
@@ -4695,7 +4899,17 @@ fn null_tested_roots(
         // allocating one: its value at the test is this evaluation, never a
         // stale one.
         for (fi, &(def, pred)) in forwarded.iter().enumerate() {
-            if fi == 0 && def == pred && def != alloc_block {
+            // A forwarding edge that leaves the `phi`'s own block carries that
+            // `phi`'s evaluation on this path, fresh, whichever arm ran. A `phi`
+            // defined in the allocating block itself is evaluated before the call,
+            // and stays judged by the reachability below.
+            if def == pred && def != alloc_block {
+                continue;
+            }
+            // The tested `phi`'s own entry: SSA form guarantees its def dominates
+            // a direct use, so a test there sees this evaluation of the phi, never
+            // a stale one, and the forwarded entries below keep their judgment.
+            if fi == 0 && def != alloc_block && doms[pred].contains(&def) {
                 continue;
             }
             if after_alloc.contains(&pred)
@@ -4711,6 +4925,52 @@ fn null_tested_roots(
 
 /// Indices of the blocks control can be in once it has entered block `start`:
 /// `start` itself and every block reachable from `start` along CFG edges.
+/// The blocks that dominate each block: every path from the entry to the
+/// block passes them. The iterative fixpoint; unreachable blocks keep the
+/// full set, which reads as "everything dominates them" and keeps any
+/// judgment about them conservative.
+fn dominators(succs: &[Vec<usize>]) -> Vec<HashSet<usize>> {
+    let n = succs.len();
+    let mut preds: Vec<Vec<usize>> = vec![vec![]; n];
+    for (b, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            preds[s].push(b);
+        }
+    }
+    let all: HashSet<usize> = (0..n).collect();
+    let mut dom: Vec<HashSet<usize>> = (0..n)
+        .map(|b| {
+            if b == 0 {
+                HashSet::from([0])
+            } else {
+                all.clone()
+            }
+        })
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 1..n {
+            let joined: HashSet<usize> = match preds[b].first() {
+                None => HashSet::new(),
+                Some(&p) => preds[b]
+                    .iter()
+                    .map(|&q| &dom[q])
+                    .fold(dom[p].clone(), |acc, d| {
+                        acc.intersection(d).cloned().collect()
+                    }),
+            };
+            let mut next = joined;
+            next.insert(b);
+            if next != dom[b] {
+                dom[b] = next;
+                changed = true;
+            }
+        }
+    }
+    dom
+}
+
 fn blocks_reachable_from(start: usize, succs: &[Vec<usize>]) -> HashSet<usize> {
     let mut seen = HashSet::from([start]);
     let mut work = vec![start];
