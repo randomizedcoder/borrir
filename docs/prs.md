@@ -26,6 +26,7 @@ record's own statuses — [findings/README.md](findings/README.md).
 | #7  | `kernel-field-flag` → #6    | medium   | two loads of one heap field are one flag; a writer between them retires it                                                    | broad `net/`+`drivers/net/` 4379 → 4377, E0007 182 → 180 — exactly the `udp_tunnel_nic_register` pair; netlink byte-identical                                          |
 | #8  | `findings-record` → #7      | docs     | the findings record: corpora, families, leads, six read notes                                                                 | —                                                                                                                                                                      |
 | #9  | `kernel-w0001-deref` → #7   | high     | W0001 demotes to a note unless the synthesized pointer is used for a memory access in the function (the new `Severity::Note`) | non-W0001 byte-identical on all four scans; W0001 splits — net broad 972 → 310 warnings + 707 notes, netlink 833 → 286 + 589, NFS 1041 → 459 + 604, iproute2 1 → 1 + 0 |
+| #10 | `kernel-stack-field-slots` → #9 | high | stack-struct fields are slots; the call guard over a slot's address is position-aware (sysctl family, mechanism 8) | E0007: netlink canonical 129 → 115, net broad 180 → 148, NFS 211 → 199, ipr unchanged — 44 cleared, +8 new NFS rows in two root-caused deferred families |
 
 ## #3 `kernel-leak-shapes` → main — high
 
@@ -170,6 +171,47 @@ row into two — 972 keys become 1017, nothing new. 60 tests, the probe
 gains the loaded-through negative, xtcp2's kernel fixture gains both
 rows (12, still PASS).
 
+## #10 `kernel-stack-field-slots` → #9 — high
+
+K5's first PR, the sysctl family (mechanism 8 of the E0007 container
+inventory) as two code commits. **`d981107`** makes the call guard
+position-aware: a call over a slot's address blocks a load only when
+it can execute before it — same block only at an earlier position, and
+cross-block only on a path that need not pass the store's block (the
+store overwrote whatever the callee wrote; this also handles the
+kernel's entry-block `memset` over the whole struct). **`89a2c4b`**
+keys a stack-struct field as `<alloca>#<idx>,<idx>,…` — constant
+`getelementptr` indices from a non-`ptr` alloca — so every
+per-statement re-materialized address of the field is one slot;
+`slot_load_names_last_store` is generic over the key and shares every
+guard with plain slots. Two stored pointers, or a non-pointer store
+covering the field's bytes, is ambiguous and not followed; a call
+over the whole struct marks every field of that struct.
+
+Measured honestly against a `def8d2b` baseline worktree build
+(`/tmp/{nl3,nlb,nfs3,ipr3}-k5-{base,new}`): E0007 netlink canonical
+**129 → 115**, `net/`+`drivers/net/` **180 → 148**, NFS **211 →
+199**, iproute2 byte-identical — 44 rows cleared. The clear splits:
+sysctl_net_ipv4 18 (the three handlers; `proc_tcp_fastopen_key`'s 6
+stay for mechanism 4), mptcp/ctrl 12, `gred_change` 2 via the guard
+half (`gred_change_vq(&prealloc)` must pass the kzalloc store blocks
+before the `kfree`; both real paths leak-free), and NFS 12 in the
+RPC arg structs (`nfs3_proc_link`'s `res.fattr = nfs_alloc_fattr()` …
+`nfs_free_fattr(res.fattr)` — the same stack-struct mechanism, not in
+the original estimate). Non-E0007 rows: nothing moved except 8 new
+NFS rows in two root-caused deferred-family sites — `write_filehandle`
+E0003+E0006 (the guard exposes the real `dname`/`path` alias into one
+buffer, both read by the tracepoint — K6's idiom) and
+`nfsd4_list_rec_dir` E0008 ×6 (the field identity roots the stack
+`list_head`, so `list_for_each_entry_safe` reports maybe-freed at the
+merge — the `list.h` family). Both left as leads in the container-family
+note. The xtcp2 `sysctl_table_handoff` row caught two boundary bugs
+before the scan (a scalar `alloca` beside the struct made every
+struct's fields opaque; another struct's call marked this struct's
+fields) — fixed and pinned in `tests/ir/field-slots.ll` (9 functions,
+4 expected rows; 8 rows on the parent). 62 tests, xtcp2 kernel 14
+rows, probes and regressions unchanged.
+
 ## Drafts
 
 - **#1 `fix/heap-field-reload`** (3 commits): follow a pointer through
@@ -184,9 +226,9 @@ rows (12, still PASS).
 
 ## Gates (every PR in the stack)
 
-`cargo test --workspace` green (60 tests at #9), `nix fmt`,
+`cargo test --workspace` green (62 tests at #10), `nix fmt`,
 `nix flake check`, `examples/regressions` clean with default options,
-the xtcp2 selftests (kernel 12 rows, iproute2 12 rows), the probes
+the xtcp2 selftests (kernel 14 rows, iproute2 12 rows), the probes
 matrix re-verified (controls unchanged), and before/after scans with
 baseline worktree builds of the parent commit. Clippy is broken in
 the toolchain for base and branches alike (`check-cfg` needs

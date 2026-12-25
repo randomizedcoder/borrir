@@ -24,7 +24,7 @@ maybe-freed — the `rps.ll` there is the minimal pin.
 | 5 | `CONFIG_DEBUG_LIST` valid-guard edge: the publish is guarded by `__list_add_valid_or_report`'s opaque `i1` return, and the skip edge keeps the roots Live; join `(Live, Escaped) → Live` | cls_api `tcf_chain0_head_change_cb_add` 6 | block `%300`: `%305 = call i1 @__list_add_valid_or_report`, `%312 = and(true, %305)`, br → `%314` (the four list_add stores) / `%313` (skip); VIEW-TRACE blk=363: pred=286 all `null`, pred=362 all `live` | a rules fact that the valid-or-report callee returns true, or treat the `and(true, …)` guard as always-taken |
 | 6 | integer-typed container field: the published pointer rides an integer field (tagged pointer), so provenance dies | em_text 6 | em_textdata maps | K6-adjacent; provenance half first |
 | 7 | contained child vs freed parent: the error path frees the parent object while the child root is Contained in it; Contained reports at ret | devmem 6, act_api 6, dev.c `alloc_netdev_mqs` 2 | the child rides in the container; the free-of-parent frees both in reality | the frees-through composition: a parent free releases its Contained children |
-| 8 | sysctl `struct ctl_table` stack struct: `tbl.data = kmalloc(); …; proc_dostring(&tbl, …); kfree(tbl.data)` | **sysctl_net_ipv4 24 + mptcp/ctrl 12 + sysctl_net_core 7 (unverified shape)** | see below | the stack-struct-field slot extension + a `proc_do*` field-neutral rules fact |
+| 8 | sysctl `struct ctl_table` stack struct: `tbl.data = kmalloc(); …; proc_dostring(&tbl, …); kfree(tbl.data)` | **measured clear in #10: 18 + 12 + NFS 12** (was estimated 24 + 12 + 7) | see below | the stack-struct-field slot extension + the position-aware guard (the `proc_do*` rules fact was **not** needed — errata) |
 | 9 | everything else: the long tail (one-off shapes, live views not yet triaged) | remainder | — | per-row reads |
 
 ## Mechanism 8 in full: the sysctl family (≈43 net rows, largest bucket)
@@ -124,10 +124,54 @@ missing field identity — the call guards reject any call sharing the
 load's block regardless of order, and in this shape every load and
 call shares block `%283`. The fix is the field-slot identity plus a
 position-aware same-block guard (`ci < ii`); no named-callee
-knowledge anywhere. Expected clear: available_ulp, both
-congestion_control functions (≈18 rows in sysctl_net_ipv4 if
-`proc_tcp_fastopen_key`'s 6 are the atomics shape), mptcp/ctrl 12,
-sysctl_net_core's share once read.
+knowledge anywhere.
+
+## Measured clear (2026-12-24, after `kernel-stack-field-slots`)
+
+Landed as PR #10 (two code commits): the guard, then the field slots.
+Before/after against a `def8d2b` baseline worktree, same DBs, rules
+and PATH per scan (`/tmp/{nl3,nlb,nfs3,ipr3}-k5-{base,new}`):
+
+- netlink canonical E0007 **129 → 115**; `net/`+`drivers/net/`
+  **180 → 148** — sysctl_net_ipv4 18 (the three handlers; fastopen's
+  6 stay, the atomics shape), mptcp/ctrl 12, and `gred_change` 2
+  (unplanned, via the guard half: `prealloc`'s two kzalloc-arm
+  stores, `gred_change_vq(&prealloc)` cannot reach the `kfree`
+  without passing them — sound, both real paths leak-free).
+- NFS **211 → 199**: 12 rows of the same stack-struct mechanism in
+  the RPC arg structs (`nfs3_proc_link`'s
+  `res.fattr = nfs_alloc_fattr()` … `nfs_free_fattr(res.fattr)`,
+  read and verified) — **not** in the ≈43 estimate, which came from
+  the netlink corpora only.
+- iproute2 byte-identical (54 → 54). Total: 44 E0007 rows cleared.
+- `sysctl_net_core.c`'s 7 rows are **not** mechanism 8 (read at
+  source, correcting the row below): `flow_limit_cpu_sysctl` is a
+  loop-carried maybe-alloc (mechanism 3) and `rps_sock_flow_sysctl`
+  publishes a tagged pointer (mechanism 9's neighborhood). The
+  family's real extent: netlink corpora + NFS's RPC-arg shapes.
+
+Two boundary bugs the first cut had, both caught by the xtcp2
+`cases.c` row (a scalar `alloca` beside `tbl` made every struct's
+fields opaque, because the whole-struct key's empty path prefix-
+matched every path of every struct; and calls over another struct's
+address marked this struct's fields the same way) — fixed and pinned
+in `tests/ir/field-slots.ll` before the scan. Call collection also
+moved after the stores so a call before the first store is recorded.
+
+Eight new rows in NFS, both sites root-caused and left as leads
+(neither is the mechanism-8 shape):
+
+- `fs/nfsd/nfsctl.c` `write_filehandle` E0003+E0006 — the guard
+  makes the `dname` load name the parameter, so the real alias of
+  `dname` and `path` (both read-only pointers into one buffer,
+  handed to the `trace_nfsd_ctl_filehandle` tracepoint) is reported —
+  the K6 two-args-one-buffer idiom, invisible while loads after
+  calls named nothing.
+- `fs/nfsd/nfs4recover.c` `nfsd4_list_rec_dir` E0008 ×6 — the field
+  identity makes the stack `list_head ctx.names`'s loads name the
+  init stores, so the `list_for_each_entry_safe` walk reports
+  maybe-freed at the merge — the same `include/linux/list.h` family
+  as the E0005 backlink (K5's deferred sibling).
 
 ## What I may have wrong
 
@@ -135,9 +179,10 @@ sysctl_net_core's share once read.
   `/tmp/nfs3-k4-new`, …) at `def8d2b`; the E0007 set is unchanged by
   the K4 W0001 split (verified by key diff), but other scans may
   differ in the tail.
-- `sysctl_net_core.c`'s 7 rows are counted into mechanism 8 by shape
-  from the concentration list, not yet read in IR — they may be the
-  `proc_dointvec`/per-netns variant or something else.
+- `sysctl_net_core.c`'s 7 rows are no longer unread — see the
+  measured-clear section above: they are mechanisms 3 and 9, not 8
+  (so the ≈43 estimate was ~11 high on the netlink side and missed
+  the 12 NFS RPC-arg rows entirely).
 - igmp's share of mechanism 1 is unverified (the drain is
   `kfree_rcu`, which may make it a deferred-free shape instead of
   post-free publish).

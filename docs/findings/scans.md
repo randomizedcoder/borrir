@@ -19,13 +19,20 @@ between the two pins show it as a line-number shift (the E0005 in
 `netlink_dump` is `:2364` at the scan's pin, `:2358` at the NFS pin).
 
 All numbers below are at borrIR **`kernel-field-flag` `b026d0c`**
-(2026-12-24, post-K3) unless the row says otherwise. One K-item
+(2026-12-24, post-K3) unless the row says otherwise. Two K-items
 moved a number since: **K4** (`kernel-w0001-deref` `def8d2b`, 2026-12-24)
 splits every W0001 row into a warning (the pointer is used for a memory
 access) or a note (everything else) — net broad 972 → 310 + 707, netlink
 canonical 833 → 286 + 589, NFS 1041 → 459 + 604, iproute2 1 → 1 + 0;
 the non-W0001 rows are byte-identical on all four scans, so the rest of
-this file's inventories stand. Every K-item in
+this file's inventories stand — and **K5's first PR**
+(`kernel-stack-field-slots` `5176901`, 2026-12-24) makes stack-struct
+fields slots: E0007 netlink canonical 129 → 115, broad 180 → 148, NFS
+211 → 199, iproute2 54 → 54 (byte-identical) — the sysctl family, the
+NFS RPC-arg-struct rows, and `gred_change`; eight new NFS rows appear
+in two already-tracked families (K6's two-args-one-buffer in
+`write_filehandle`, the `list.h` merge family in `nfsd4_list_rec_dir`).
+Every K-item in
 [docs/kernel-checker-plan.md](../kernel-checker-plan.md) re-measures the
 affected scan against a baseline build of its parent tip; the deltas are in
 [docs/implementation-progress.md](../implementation-progress.md), this file
