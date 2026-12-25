@@ -108,8 +108,9 @@ machinery keys on fields.
    `xchg`), the tagged `xchg` share stacks with mechanism 6.
 3. Mechanism 1 (post-free publish) — 2 verified rows, reproducer
    banked, zero soundness risk (only adds escapes).
-4. Mechanisms 7, 5, 3, 6 — container-teardown, DEBUG_LIST guard,
-   loop-backedge null test, tagged fields; each bounded and witnessed.
+4. Mechanisms 7, 5, 3, 6 — ~~container-teardown~~ (done, part 4),
+   DEBUG_LIST guard, loop-backedge null test, tagged fields; each bounded
+   and witnessed.
 5. Mechanism 2 — stays the deferred either-or K-item.
 
 ## Errata (2026-12-24, same day, before any PR)
@@ -236,8 +237,82 @@ future refinement could consult the null test that guards the use).
 the publish's load names no root — the slot-held-two-values boundary
 from the mechanism-8 work.
 
+## Measured clear, part 4 (2026-12-24, after `kernel-container-teardown` #13)
+
+Mechanism 7 resolved with a field-identity core and a clobber-not-wipe
+periphery. The witnesses: `tcf_idr_create` 6 (`%.0217`/`%.0220`/`%.0213`
+are heap phis of the per-arm `kzalloc_obj` calls — the checker never
+gave a `phi` field identity, so the err unwind in 349/352/355 freed
+registers the field map never owned), `net_devmem_bind_dmabuf` 6 (the
+freelist `%.0457` and `tx_vec` `%.0456` live in the fields of the brand
+`%.0455` — the value the err path frees), and `alloc_netdev_mqs` 2
+(the percpu `dev->pcpu_refcnt` — a `ptr addrspace(256)` load).
+
+The changes, each trace-verified on the witness files: `parse_load` and
+`parse_ptr_null_cmp` take the `ptr addrspace(N)` qualifier (a percpu
+field load and its NULL guard parse like any other); a `phi` all of whose
+arms this one statement allocated is a *heap phi* with full field
+identity (`one_statement_phis()` — same `!dbg` no longer required);
+the field-map join keeps an entry while the defining register dominates
+the load (`entry_values()`, `dominators()`); a frees-rule callee with a
+foreign argument, and a store through a foreign pointer, clobber the
+fields of a *captured* object — only maybe gone — instead of wiping the
+whole map (an object whose address never left cannot be written that
+way at all); `may_overlap` is root-first (a nested member store
+`[[0,7],[0,0]]` no longer clobbers the sibling `[[0,15]]` — the last
+two act_api rows); and the field-slot pre-pass follows heap-phi fields,
+so the C guard after `parent->field = alloc()` reads the stored phi back
+and its NULL arm marks the child `Null` — on the `kfree(parent)` path
+the allocation failed, nothing leaked.
+
+Measured (against #12's `/tmp/{nl3,nlb,nfs3,ipr3}-k7-new`): the code
+alone netlink canonical **113 → 97**, net broad **138 → 121**, NFS
+**198 → 137**, iproute2 **54 → 54** — zero new rows on all four.
+Removed, kernel side: `mptcp_mib_alloc` `%9`/`%30`, `netdev_core_stats_
+alloc` `%9`/`%30`, `metadata_dst_alloc_percpu` `%35`/`%80`, `qdisc_alloc`
+`%403`/`%424`, `net_devmem_bind_dmabuf` ×6, `vxlan_vni_alloc` `%56`/`%77`,
+and (net broad only) `udp_pernet_table_alloc` `%286`. The **NFS −61** is
+the same field-identity family at scale — spot-verified at three
+functions against the kernel source (`nfs_alloc_server`
+fs/nfs/client.c:1106-1126, `svc_export_alloc` fs/nfsd/export.c:1575-1595,
+`rpcrdma_regbuf_alloc_node` net/sunrpc/xprtrdma/verbs.c:1371-1383 — all
+three are `parent->field = alloc()` + `if (!parent->field) kfree(parent)`,
+the row fired on the path the guard proved the allocation failed).
+
+**The `free_percpu` rules fact** (kernel.json, mirrored in nfs.json): a
+frees rule for parameter 0. Without it, the heap-phi provenance had let
+`escape_on_call` clear the failed-swap class (`if (p &&
+cmpxchg(&f, NULL, p)) free_percpu(p)`) by accident. With it: netlink
+canonical 97 → **85**, net broad 121 → **109** — 16 removed (the
+`tcf_idr_create` 6 themselves, `alloc_netdev_mqs` `%112`/`%133`,
+`qdisc_alloc` `%306`/`%327`, `basic_change`/`mall_change`/`u32_change` ×2
+each — the `free_percpu(dev->field)` teardowns) and 4 back
+(`netdev_core_stats_alloc` 2, `mptcp_mib_alloc` 2 — the deferred
+either-or family, base-present, hidden until now by that escape
+accident, visible again once `free_percpu` means free). NFS 137 → 137,
+row-identical. Against the `556de63` baseline (base + rules fact):
+netlink canonical 115 → 85, net broad 140 → 109, NFS 198 → 137,
+iproute2 54 → 54 — **zero new rows on all four**.
+
 ## What I may have wrong
 
+- The NFS −61 spot-checks cover three of the removed functions;
+  the rest (nfsd/nfs4state.c 6, localio.c 6, nfs4proc.c 10 …) are the
+  same `dev->field = alloc()` + null-guard + `kfree(parent)` shape by
+  eye, not verified against the source function by function.
+- The core claim — the child is `Null` on the parent's free path, not
+  "freeing a parent releases its children" — depends on the guard
+  being the load of the same field the store filled. `if (p = alloc(),
+  !p) kfree(parent)` with no reload (an SSA p, never a field load) is a
+  different shape the field-slot pre-pass does not claim to handle.
+- The 4 rows back (`netdev_core_stats_alloc`, `mptcp_mib_alloc`) being
+  "the deferred mechanism-2 family, previously hidden": the either-or
+  judgement is the deferred item; the hidden state was real, and the
+  current rows are the same FPs at a measured count.
+- The `udp_pernet_table_alloc` removal is from the removed-row diff only
+  (`udptable->hash` is `vmalloc_huge` — a `dev->field = alloc()` child of
+  the `kmalloc_obj` parent, verified by eye, not through the fix stack
+  piece by piece).
 - Row counts are from the k4-new scans (`/tmp/nlb-k4-new`,
   `/tmp/nfs3-k4-new`, …) at `def8d2b`; the E0007 set is unchanged by
   the K4 W0001 split (verified by key diff), but other scans may
