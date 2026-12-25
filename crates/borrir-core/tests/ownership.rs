@@ -46,6 +46,39 @@ fn slot_call_order() {
     );
 }
 
+/// An inline-assembly operand list carrying `elementtype(...)` used to be
+/// cut short at the last `elementtype(` instead of the list opener, so no
+/// operand reached the checker and `--escape-on-call` could not see the
+/// publish. The unconditional xchg hands the allocation off through its
+/// operand; the cmpxchg under a NULL guard does not (the skip edge joins
+/// the publish edge), and a register-only list without parentheses still
+/// parses.
+#[test]
+fn asm_elementtype() {
+    let ir = include_str!("ir/asm-elementtype.ll");
+    check_fixture(
+        ir,
+        &[
+            ("@asm_xchg_publish", "E0007"),
+            ("@asm_xchg_publish", "E0007"),
+            ("@asm_cmpxchg_maybe", "E0007"),
+            ("@asm_cmpxchg_maybe", "E0007"),
+            ("@asm_reg_args", "E0007"),
+        ],
+    );
+    check_fixture_opts(
+        ir,
+        &CheckOptions {
+            escape_on_call: true,
+            ..CheckOptions::default()
+        },
+        &[
+            ("@asm_cmpxchg_maybe", "E0007"),
+            ("@asm_cmpxchg_maybe", "E0007"),
+        ],
+    );
+}
+
 /// A stack-struct field is a slot keyed on the `alloca` and the constant
 /// index path, so a fresh `getelementptr` per statement addresses the same
 /// field; the call, ambiguity, and opaque-store guards match the plain-slot

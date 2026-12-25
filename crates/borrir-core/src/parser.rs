@@ -1042,10 +1042,13 @@ fn parse_asm_call(rhs: &str) -> (Vec<CallArg>, bool) {
     let ret_is_ptr = before_asm
         .split_whitespace()
         .any(|t| t == "ptr" || t.ends_with('*'));
-    // Find the last '(' outside quotes
+    // Find the argument list's '(': the first one after the template and constraint strings
+    // have closed. The last '(' outside quotes is wrong once the operands carry
+    // `elementtype(...)` — the last one of those would win instead.
     let mut last_open = None;
     let mut in_str = false;
     let mut esc = false;
+    let mut closed_strings = 0;
     for (idx, ch) in rhs.char_indices() {
         if in_str {
             if esc {
@@ -1054,11 +1057,13 @@ fn parse_asm_call(rhs: &str) -> (Vec<CallArg>, bool) {
                 esc = true;
             } else if ch == '"' {
                 in_str = false;
+                closed_strings += 1;
             }
         } else if ch == '"' {
             in_str = true;
-        } else if ch == '(' {
+        } else if ch == '(' && closed_strings >= 2 {
             last_open = Some(idx);
+            break;
         }
     }
     let mut args = Vec::new();
