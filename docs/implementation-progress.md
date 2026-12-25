@@ -12,19 +12,19 @@ with a reason.
 
 ## Item status
 
-| Item | What                                                          | Status    | Branch                     | PR  | Notes                                                                      |
-| ---- | ------------------------------------------------------------- | --------- | -------------------------- | --- | -------------------------------------------------------------------------- |
-| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo      | —                          | —   | first item; enables the rest                                               |
-| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review | `kernel-err-bands`         | #4  | PR open; netlink scan measured, see 2026-12-22 log                         |
-| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review | `kernel-slot-handoff`      | #5  | PR open; see 2026-12-23 log                                                |
-| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review | `kernel-frees-through`     | #6  | PR open; see 2026-12-23 log                                                |
-| K2c  | same-module frees hop (`destroy` → inner free)                | todo      | —                          | —   | decide after K2b; may stay a harness-rules concern                         |
-| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-review | `kernel-field-flag`        | #7  | fix + tests; 12 fixture rows in xtcp2                                      |
-| K4   | W0001 only when the synthesized pointer is dereferenced       | in-review | `kernel-w0001-deref`       | #9  | `Severity::Note`; W0001 split measured on all 4 scans                      |
-| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-review | `kernel-stack-field-slots` | #10 | first PR: sysctl family measured clear (44 E0007 rows); see 2026-12-24 log |
-| K6   | E0003/E0004/E0006 aggregate idioms                            | todo      | —                          | —   | reconcile against `feat/c-ownership-refinements` first                     |
-| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo      | —                          | —   | after K1–K3                                                                |
-| S3   | clippy in CI                                                  | todo      | —                          | —   | any time                                                                   |
+| Item | What                                                          | Status    | Branch                                                    | PR       | Notes                                                                                                                          |
+| ---- | ------------------------------------------------------------- | --------- | --------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo      | —                                                         | —        | first item; enables the rest                                                                                                   |
+| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review | `kernel-err-bands`                                        | #4       | PR open; netlink scan measured, see 2026-12-22 log                                                                             |
+| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review | `kernel-slot-handoff`                                     | #5       | PR open; see 2026-12-23 log                                                                                                    |
+| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review | `kernel-frees-through`                                    | #6       | PR open; see 2026-12-23 log                                                                                                    |
+| K2c  | same-module frees hop (`destroy` → inner free)                | todo      | —                                                         | —        | decide after K2b; may stay a harness-rules concern                                                                             |
+| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-review | `kernel-field-flag`                                       | #7       | fix + tests; 12 fixture rows in xtcp2                                                                                          |
+| K4   | W0001 only when the synthesized pointer is dereferenced       | in-review | `kernel-w0001-deref`                                      | #9       | `Severity::Note`; W0001 split measured on all 4 scans                                                                          |
+| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-review | `kernel-stack-field-slots`, `kernel-asm-elementtype-args` | #10, #11 | #10: sysctl family measured clear (44 E0007 rows); #11: the atomics family was a parser bug — 9 E0007 rows; see 2026-12-24 log |
+| K6   | E0003/E0004/E0006 aggregate idioms                            | todo      | —                                                         | —        | reconcile against `feat/c-ownership-refinements` first                                                                         |
+| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo      | —                                                         | —        | after K1–K3                                                                                                                    |
+| S3   | clippy in CI                                                  | todo      | —                                                         | —        | any time                                                                                                                       |
 
 Cross-branch context at the time of writing: PR 3 (`kernel-leak-shapes`) is
 open; PRs 1–2 are drafts; `feat/c-ownership-refinements` (15 commits) and its
@@ -106,6 +106,62 @@ K2b branch: 1740 findings, 211 E0007, 1041 W0001 — byte-identical before and
 after K2b.
 
 ## Work log
+
+### 2026-12-24 — K5's second PR on `kernel-asm-elementtype-args`
+
+Mechanism 4 (the atomics family) turned out to be a **parser bug**. The
+kernel's `xchg()`/`cmpxchg()` lower to inline assembly on x86, not
+`atomicrmw`, and their operand lists carry `elementtype(...)`, e.g.
+`tcp_fastopen_reset_cipher`'s
+`%342 = call ptr asm sideeffect "xchgq ${0:q}, $1", "=r,=*m,0,*m,~…"
+(ptr elementtype(ptr) %316, ptr %.0204, ptr elementtype(ptr) %316)`.
+`parse_asm_call` found the argument list by taking the last `(` outside
+quotes — with `elementtype(…)`, that lands inside the last one, the real
+list never parsed, and no operand reached the checker: `--escape-on-call`'s
+Read-and-may-capture hand-off could not see the publish (verified: a
+minimal xchg publish is clean under the flag once the args parse; the
+pre-fix binary reports it). The fix takes the first `(` after the template
+and constraint strings close — `tcp_fastopen_reset_cipher`'s 6 rows clear
+with no new modeling at all.
+
+- **The two rows that survive are not mechanism 4**, read at source and
+  IR after the fix: `netdev_core_stats_alloc`'s 2 (`cmpxchg` under
+  `if (p && cmpxchg(...)) free_percpu(p)`) — the escape now fires, but
+  the NULL guard's skip edge joins the publish edge and the lattice's
+  `(Escaped, Live) → Live` keeps the row: mechanism 2's either-or
+  family, reclassified in the findings note. And the earlier claim that
+  `proc_tcp_fastopen_key`'s 6 were "the atomics shape" was wrong —
+  read in IR they are mechanism 8's residue: the only always-taken
+  hand-off would be the `kfree` reload, which the whole-struct
+  `proc_dostring(&tbl)` call blocks (it may rewrite the field), and the
+  `snprintf(tbl.data+off)` escapes are maybe-path (the loop's iteration
+  count is opaque) — the named-callee `proc_do*` fact the errata removed
+  is what this one function would need. The note's mechanism-8 row and
+  the #10 PR text are corrected alongside.
+- **Measured** against a `kernel-stack-field-slots` `5176901` baseline
+  worktree build (`/tmp/{nl3,nlb,nfs3,ipr3}-k6-{base,new}`): net broad
+  E0007 **148 → 140** — `tcp_fastopen_reset_cipher` 6 plus the unplanned
+  but same-shape `cipso_v4_req_setattr` 2 (`opt = kzalloc(…)` …
+  `unrcu_pointer(xchg(&req_inet->ireq_opt, opt))`, old freed by
+  `kfree_rcu`, failure label frees both — read and verified), NFS
+  **199 → 198** — `nfs_netns_identifier_store`'s `kmemdup_nul` published
+  by `xchg(&c->identifier, p)` with the old identifier freed — read and
+  verified; netlink canonical and iproute2 byte-identical. **Zero new
+  rows on all four scans** — the other effects an asm arg could carry
+  (aliasing is readonly, no mutation, no frees) do not fire.
+- Fixtures: `tests/ir/asm-elementtype.ll` (the unconditional xchg
+  publish clean under the flag; the cmpxchg-under-NULL-guard maybe row
+  staying; the plain-args control) + `asm_elementtype` — verified to pin
+  (fails on the parent). xtcp2's kernel fixture gains the same two
+  shapes as C (`asm_xchg_publish` clean, `asm_cmpxchg_maybe` E0007 —
+  clang 22 emits the kernel's exact "=r,=*m,0,*m" / "={ax},=*m,r,0,*m"
+  shapes): 16 rows, all PASS. 63 tests, `nix fmt`, `nix flake check`,
+  regressions clean, probes unchanged (xps 0, xps2 0, rps 1 — mechanism
+  1 still pinned, sysctl 0, xchg 0, cmpxchg 0).
+- A gap recorded for later: `memory_access_values` still does not seed an
+  asm operand, so an `inttoptr` whose only memory use is an asm `*m`
+  operand demotes to a note (no such row in today's corpora — W0001
+  counts unchanged on all four scans).
 
 ### 2026-12-24 — K5's first PR implemented on `kernel-stack-field-slots`
 

@@ -236,8 +236,9 @@ named-callee rules fact.
 
 _Amended 2026-12-24, after the first PR landed on `kernel-stack-field-slots`._
 The sysctl family is measured clear: sysctl_net_ipv4 24 → 6 E0007
-(the remainder is `proc_tcp_fastopen_key`, the atomics family — the
-next mechanism), mptcp/ctrl 12 → 0; sysctl_net_core's 7 rows are
+(the remainder is `proc_tcp_fastopen_key` — corrected below, after the
+mechanism-4 read: it is the sysctl family's own residue, not the atomics
+shape), mptcp/ctrl 12 → 0; sysctl_net_core's 7 rows are
 other mechanisms (a loop-carried maybe-alloc and a tagged-pointer
 publish) and stay. Two boundaries the machinery needed beyond the
 first cut, both now pinned by fixtures: a field overlaps only within
@@ -245,10 +246,28 @@ its own struct (the scalar `alloca` beside `tbl` and calls over another
 struct's address are not writes to `tbl`'s fields), and calls over
 struct addresses collect after the stores so a call before the first
 store is still recorded. The measurement on all four scans is in the
-work-log entry for 2026-12-24. Ordered after it by impact over effort: plain atomics, the
-post-free publish (`rps.c`), container teardown, the DEBUG_LIST guard,
-the loop-backedge null test, tagged fields. The either-or correlated-phi
-family stays a separate deferred item. Original text below.
+work-log entry for 2026-12-24.
+
+_Amended 2026-12-24, after the second PR (`kernel-asm-elementtype-args`)._
+The "plain atomics" family turned out to be a parser bug: the kernel's
+`xchg()`/`cmpxchg()` lower to inline assembly whose operand lists carry
+`elementtype(…)`, and `parse_asm_call` cut the list at the last
+`elementtype(` instead of the opener, so no operand reached the checker
+and `--escape-on-call` never saw the publish. Taking the opener as the
+first `(` after the template and constraint strings close clears every
+unconditional `xchg` publish with no new modeling — 9 E0007 rows measured
+(`tcp_fastopen_reset_cipher` 6, `cipso_v4_req_setattr` 2, NFS's
+`nfs_netns_identifier_store` 1), zero new rows, canonical and iproute2
+byte-identical. What remains of the mechanism: the `cmpxchg`-under-a-
+NULL-guard shape (`netdev_core_stats_alloc`'s 2 rows) is the either-or
+correlated-phi family — the escape fires, the skip edge joins, the
+lattice keeps the row — and the tagged `xchg` share stacks with the
+integer-field item. The corrected ordering after it by impact over
+effort: the post-free publish (`rps.c`), container teardown, the
+DEBUG_LIST guard, the loop-backedge null test, tagged fields, the
+`proc_do*` field-stability fact for `proc_tcp_fastopen_key`. The
+either-or correlated-phi family stays a separate deferred item.
+Original text below.
 
 The postfilter's `_e0005` refutes two shapes of "stack pointer escapes via
 store into X": the intrusive-list backlink (`list_add(new, &local_head)`
