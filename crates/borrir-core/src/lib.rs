@@ -1863,7 +1863,11 @@ join:
   ret void
 }
 "#,
-                &["E0008", "E0007"],
+                // The either-or: every path discharged `%p` — `keep` published
+                // it, `drop` freed it — so no leak is claimed at the return;
+                // the defect this shape carries is the join's use of the
+                // maybe-freed pointer, which keeps its row.
+                &["E0008"],
             ),
             (
                 "capturing call without the option still leaks",

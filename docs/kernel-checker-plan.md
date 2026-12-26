@@ -309,10 +309,25 @@ skip an argument the callee receives read-only — a store into
 unblocked the list-walk shapes' `ctx.names` loads, measured +12 on
 nfs3, so in-module callees stay out. nlb 87→81 — the 6
 `proc_tcp_fastopen_key` rows — everything else byte-identical, zero
-new rows). The either-or
-correlated-phi family stays a separate deferred item — the crossed
-publish's walk is its partial cousin (a two-pointer correlate, not the
-either-or publish). Original text below.
+new rows). ~~The either-or correlated-phi family stays a separate
+deferred item — the crossed publish's walk is its partial cousin (a
+two-pointer correlate, not the either-or publish).~~ **Done as the
+mechanism-2 PR on `kernel-either-or`** (`discharged_on_every_path`):
+for a MaybeFreed root at return, every path must pass a hand-off
+block, a frees-rule block, or the side of a branch a sound NULL test
+of the root decided — the `p == NULL` arm of `if (p && cmpxchg(...))`
+proves the allocation never happened. The NULL arm reads the
+`null_tests` map (a prov-carrier first cut was unsound and equally
+cheap to measure — a gep or a mixed phi can be NULL while the root is
+live — so the sound guards decide). Measured vs #17: E0007 nl3
+63→37, nlb 81→49, nfs3 126→107, ipr3 54→50 — the named six
+(`bpf_xdp_link_attach`, `netdev_core_stats_alloc`, `mptcp_mib_alloc`)
+plus the family at scale (register-vs-free_netdev, list_add-vs-kfree,
+rcu_assign_pointer-vs-kfree, the hash-or-free races, `*bufp = buf`),
+every one of the 55 cleared rows adjudicated against source, zero new
+rows. The `-O0` field-reload rows (`br_vlan_add`'s pcpu roots, two
+`svc_rdma` rows) stay: the null test sees the load, not the phi.
+Original text below.
 
 The postfilter's `_e0005` refutes two shapes of "stack pointer escapes via
 store into X": the intrusive-list backlink (`list_add(new, &local_head)`

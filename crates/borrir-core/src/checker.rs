@@ -811,6 +811,11 @@ struct Analysis<'a> {
     /// register: the E0007's crossed-publish refinement reads it (see
     /// `escaped_on_every_path`). Filled during `check`, so a `RefCell`.
     escape_sites: std::cell::RefCell<HashMap<String, BTreeSet<usize>>>,
+    /// The blocks where a frees rule actually freed a root, keyed by the root
+    /// register: the E0007's either-or refinement reads it together with the
+    /// escape sites (see `discharged_on_every_path`). Filled during `check`,
+    /// so a `RefCell`.
+    free_sites: std::cell::RefCell<HashMap<String, BTreeSet<usize>>>,
 }
 
 impl<'a> Analysis<'a> {
@@ -1799,6 +1804,7 @@ impl<'a> Analysis<'a> {
             let mut worklist: VecDeque<usize> = VecDeque::new();
             worklist.push_back(0);
             let fixpoint_sites = std::cell::RefCell::new(HashMap::new());
+            let fixpoint_free_sites = std::cell::RefCell::new(HashMap::new());
             let transfer = Transfer {
                 prov: &prov,
                 roots: &roots,
@@ -1812,6 +1818,7 @@ impl<'a> Analysis<'a> {
                 callees,
                 opts,
                 escape_sites: &fixpoint_sites,
+                free_sites: &fixpoint_free_sites,
             };
 
             let mut iter_guard = 0usize;
@@ -1883,6 +1890,7 @@ impl<'a> Analysis<'a> {
             out_states,
             edges,
             escape_sites: std::cell::RefCell::new(HashMap::new()),
+            free_sites: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -1903,6 +1911,7 @@ impl<'a> Analysis<'a> {
             callees: self.callees,
             opts,
             escape_sites: &self.escape_sites,
+            free_sites: &self.free_sites,
         };
         // The crossed-publish E0007 refinement judges a return only against a
         // complete set of hand-off sites, so sweep the converged states once,
@@ -2363,6 +2372,19 @@ impl<'a> Analysis<'a> {
             if matches!(st, OwnState::Live) && self.escaped_on_every_path(rname, chk.blk, chk.via) {
                 continue;
             }
+            // The either-or: one branch hands the root off, the other frees
+            // it, and the join reads (Escaped, Freed) and settles on
+            // MaybeFreed, so the free won. When every path from the allocation
+            // to this return hands it off, frees it, or proves it never
+            // allocated (the NULL arm of a null test of one of its own
+            // carriers), each path discharged the root its own way and no leak
+            // is claimed. A path that does none of those is the leak the row
+            // is for.
+            if matches!(st, OwnState::MaybeFreed { .. })
+                && self.discharged_on_every_path(rname, chk.blk, chk.via)
+            {
+                continue;
+            }
             report.push(
                 Diagnostic {
                     code: "E0007",
@@ -2397,6 +2419,44 @@ impl<'a> Analysis<'a> {
         if blocks.is_empty() {
             return false;
         }
+        self.covers_every_path(rname, ret, via, blocks, false)
+    }
+
+    /// Whether every path from `rname`'s allocation to return block `ret`
+    /// discharges the root either-or: a hand-off, a free, or the NULL arm of
+    /// one of the sound NULL tests that decide it (see the E0007 site). The
+    /// witnessed form NULL-tests the merge phi of the allocation's
+    /// same-statement arms (`%.0 = phi [%9, %22], [%30, %29]`), so the
+    /// discharge leans on the same `null_tests` guard the leak rules use.
+    fn discharged_on_every_path(&self, rname: &str, ret: usize, via: usize) -> bool {
+        let mut blocks = self
+            .escape_sites
+            .borrow()
+            .get(rname)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(free) = self.free_sites.borrow().get(rname) {
+            blocks.extend(free.iter().copied());
+        }
+        if blocks.is_empty() {
+            return false;
+        }
+        self.covers_every_path(rname, ret, via, &blocks, true)
+    }
+
+    /// The shared walk: whether no path from `rname`'s allocation to return
+    /// block `ret` avoids `blocks`. `kill_arms` names, per block, the roots a
+    /// branch's condition soundly NULL-tested and the side that means NULL —
+    /// that edge is the either-or's third arm, where the allocation never
+    /// happened, so the path dies there.
+    fn covers_every_path(
+        &self,
+        rname: &str,
+        ret: usize,
+        via: usize,
+        blocks: &BTreeSet<usize>,
+        kill: bool,
+    ) -> bool {
         let def = self.func.blocks.iter().position(|b| {
             b.instructions
                 .iter()
@@ -2428,7 +2488,9 @@ impl<'a> Analysis<'a> {
             .map(|(i, b)| (b.label.as_str(), i))
             .collect();
         // The hops a walk may take: the folded CFG's edges out of each block,
-        // each carrying the NULL test its branch condition is, if any.
+        // each carrying the NULL test its branch condition is, if any, and
+        // the sound NULL tests of the either-or's third arm (`kill_arms`).
+        let mut kill_arms: HashMap<usize, (&Vec<String>, bool)> = HashMap::new();
         let mut arms: HashMap<usize, (Option<(&str, bool)>, Vec<(usize, bool)>)> = HashMap::new();
         for e in &self.edges {
             let (Some(&from), Some(&to)) = (idx.get(e.from.as_str()), idx.get(e.to.as_str()))
@@ -2443,13 +2505,19 @@ impl<'a> Analysis<'a> {
                 .and_then(|i| match &i.kind {
                     InstKind::Br { cond: Some(c), .. } => Some(c.as_str()),
                     _ => None,
-                })
-                .and_then(|c| null_test.get(c).copied());
+                });
+            if let Some(c) = cond
+                && kill
+                && let Some((roots, flag)) = self.null_tests.get(c)
+            {
+                kill_arms.insert(from, (roots, *flag));
+            }
+            let cond = cond.and_then(|c| null_test.get(c).copied());
             let side = matches!(e.label.as_deref(), Some("true"));
             let entry = arms.entry(from).or_insert((cond, Vec::new()));
             entry.1.push((to, side));
         }
-        !reaches_avoiding_consistent(def, via, ret, blocks, &arms)
+        !reaches_avoiding_consistent(def, via, ret, blocks, &arms, &kill_arms, rname)
     }
 
     fn return_views(
@@ -2602,6 +2670,11 @@ struct Transfer<'a> {
     /// converged states into the analysis's own cell before any return is
     /// judged, so the crossed-publish E0007 refinement sees every site.
     escape_sites: &'a std::cell::RefCell<HashMap<String, BTreeSet<usize>>>,
+    /// Where a frees rule freed roots, keyed by root. The fixpoint gets a
+    /// throwaway cell (its states are intermediate); `check` sweeps the
+    /// converged states into the analysis's own cell before any return is
+    /// judged, so the either-or E0007 refinement sees every site.
+    free_sites: &'a std::cell::RefCell<HashMap<String, BTreeSet<usize>>>,
 }
 
 // A failed realloc leaves its argument in the state it had before the call.
@@ -2742,6 +2815,16 @@ impl Transfer<'_> {
                         continue;
                     };
                     for root in &p.roots {
+                        // The either-or refinement reads where a free actually
+                        // fired (block granularity), so record it beside the
+                        // states it set.
+                        if matches!(update, OwnState::Freed { .. }) {
+                            self.free_sites
+                                .borrow_mut()
+                                .entry(root.clone())
+                                .or_default()
+                                .insert(pos.0);
+                        }
                         consume(root, &update, state);
                     }
                 }
@@ -4714,6 +4797,8 @@ fn reaches_avoiding_consistent(
     to: usize,
     avoid: &BTreeSet<usize>,
     arms: &HashMap<usize, (Option<(&str, bool)>, Vec<(usize, bool)>)>,
+    kill_arms: &HashMap<usize, (&Vec<String>, bool)>,
+    rname: &str,
 ) -> bool {
     if avoid.contains(&from) {
         return false;
@@ -4759,6 +4844,15 @@ fn reaches_avoiding_consistent(
                 // The true arm of `eq` (or the false arm of `ne`) is the
                 // pointer being NULL; the other arm is it being non-NULL.
                 let is_null = if side { eq } else { !eq };
+                // The either-or's third arm: this edge is the side a sound
+                // NULL test of `rname` decided, so the allocation never
+                // happened on this path and no leak is left to claim.
+                if let Some((roots, flag)) = kill_arms.get(&bi)
+                    && *flag == side
+                    && roots.iter().any(|r| r == rname)
+                {
+                    continue;
+                }
                 match next.get(ptr) {
                     Some(&decided) if decided != is_null => continue,
                     None => {

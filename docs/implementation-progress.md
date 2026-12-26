@@ -107,6 +107,77 @@ after K2b.
 
 ## Work log
 
+### 2026-12-26 — the deferred either-or PR: discharged on every path
+
+Mechanism 2, the family K5 kept deferring: `join(Escaped, Freed) →
+MaybeFreed` reported as a leak at return. The witnesses all survived
+the #15 re-measure on nl3/nlb — `bpf_xdp_link_attach` (dev.c:11128,
+prime-fail `kfree` vs `dev_xdp_attach_link` publish),
+`netdev_core_stats_alloc` (dev.c:12281, cmpxchg-loser `free_percpu` vs
+winner's publish), `mptcp_mib_alloc` (mib.c:116, the same cmpxchg) —
+and the join is correct as a lattice rule (a freed path and an escaped
+path both keep the maybe-use guards). The wash is at the return: every
+path discharged the root its own way, and the merge cannot say so.
+
+The refinement extends the #14 crossed-publish walk, which already
+answers "does every path pass an escape block" for a `Live` root. For
+a `MaybeFreed` root, `discharged_on_every_path` asks whether every
+path from the allocation to this return passes a block where a hand-off
+**or a frees rule** fired, or takes the side of a branch whose condition
+a sound NULL test of the root decided — the `p == NULL` arm of
+`if (p && cmpxchg(...))` proved the allocation never happened, so it
+is a discharge too, not a leak path. The free sites are recorded beside
+the escape sites (a `free_sites` cell the same sweep fills); the NULL
+arm reads the existing `null_tests` map, so the same guards decide
+which tests are discharges: the phi-merge form
+(`%.0 = phi [%9,%22],[%30,%29]` null-tested) is the witnessed shape and
+passes because #15's same-statement rule already treats the arms as one
+allocation. A first cut that killed the NULL arm of *any* prov carrier's
+null test was unsound — a gep or a mixed phi (`phi [%p,%use],[null,%reset]`)
+can be NULL while the root it carries is live — and measured the same
+−26 before the tightening, so the sound version (the `null_tests`
+map, not provenance) is what shipped.
+
+Fixture `tests/ir/either-or-publish.ll`: `@either_or_publish` (the
+witness shape, publish/free/null arms) and `@either_or_carrier_null`
+(the phi-merged same-statement arms) are clean; `@either_or_leak`
+(one arm discharges nowhere) keeps its row; `@either_or_edge_view`
+pins that a `ret` a per-edge view covers never sees the merge — the
+witness merges because `return READ_ONCE(dev->core_stats)` loads in
+the return block. The `escape_table` case "freed on one path after a
+hand-off on the other" now expects only its E0008: the shape is the
+either-or, the use at the join is the defect, and the E0007 on top was
+the merge artifact this PR discharges.
+
+Measured vs #17 (`/tmp/*-k7-m7` → `/tmp/*-k7-m8`, scan script
+`/tmp/m8-scans.sh`): E0007 nl3 63→37, nlb 81→49, nfs3 126→107, ipr3
+54→50; every other code byte-identical; zero new rows. All 55 cleared
+rows adjudicated against source — the family at scale: the named six
+plus `br_add_bridge`/`teql_init` (register_netdevice vs free_netdev),
+`parse_gate_list` (kfree vs list_add_tail), `qfq_change_class`
+(destroy_class vs qfq_add_to_agg), `fl_change` (error kfrees vs
+rhashtable insert), `__netlink_kernel_create` (rcu_assign_pointer vs
+kfree), `netlink_alloc_large_skb` (__build_skb vs kvfree),
+`pneigh_create` (rcu_assign_pointer vs kfree), `nbp_vlan_add`,
+`sock_map_link_create` (the prime shape), `nlm_lookup_file` (the
+classic hash-or-free race), `nfs4_callback_offload` (list_add_tail vs
+kfree), `pnfs_layoutcommit_inode`/`pnfs_report_layoutstat` (error kfree
+vs nfs4_proc hand-off), `nfsd_getxattr`/`nfsd_listxattr` (`*bufp = buf`
+vs kfree), `rpc_sysfs_xprt_dstaddr_store` (saved_addr + call_rcu),
+`__inet_bhash2_update_saddr` (the tb2 race), `inetdev_init`
+(rcu_assign_pointer(dev->ip_ptr) vs out_kfree), `tcp_bpf_sendmsg`'s
+tmp (sk_psock_queue_msg vs kfree), `svc_rdma_get_rw_ctxt` (cache-or-alloc),
+and iproute2's `rtnl_talk` buf (`*answer = buf` vs free), `names.c` /
+`bpf_legacy.c` hash entries, `nstat`'s table entries.
+
+Honest boundary: `br_vlan_add`'s pcpu roots and two
+`svc_rdma_get_rw_ctxt` rows stay — `-O0` reloads the field
+(`if (!vlan->stats)` tests the load, not the phi), so no sound NULL arm
+exists for them and the walk refuses to discharge. Gates: 70 tests
+(+`either_or_publish`), `nix fmt`, `nix flake check`, probe matrix vs
+the #17 worktree (`/tmp/pr17`) identical outside the four adjudicated
+corpus files, xtcp2 selftests 22/0 + 12/0.
+
 ### 2026-12-26 — K5's eighth PR: the `proc_do*` field-stability fact
 
 Mechanism 8's own residue: `proc_tcp_fastopen_key`'s 6 rows
