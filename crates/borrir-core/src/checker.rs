@@ -795,6 +795,9 @@ struct Analysis<'a> {
     /// position: the argument register, the register that memory holds, and whether a callee
     /// may have replaced it; see `build`.
     frees_through: HashMap<(usize, usize), Vec<(&'a str, &'a str, bool)>>,
+    /// The one pointer each stack-struct field within a handed-off region
+    /// holds, per call position; see the Transfer.
+    region_handoff: HashMap<(usize, usize), Vec<&'a str>>,
     /// The values this function uses for a memory access, closed over producers; W0001's gate
     /// (K4). See `memory_access_values`.
     derefed: HashSet<String>,
@@ -1333,6 +1336,44 @@ impl<'a> Analysis<'a> {
             }
         }
 
+        // A pointer stored into a stack-struct field goes with the region a call
+        // may keep even when the call's argument addresses an *ancestor* of the
+        // field (`switchdev_port_obj_add(dev, &mdb.obj, NULL)` covers
+        // `mdb.obj.complete_priv`): a callee that may keep the region may keep,
+        // free, or replace what any slot within it holds, so those pointers go
+        // with it the way the slot's own address does. Position-indexed like
+        // `frees_through`, and the ancestor test is the field-slot key's
+        // comma-boundary prefix (`region_covers`).
+        let mut region_handoff: HashMap<(usize, usize), Vec<&str>> = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for (ii, inst) in blk.instructions.iter().enumerate() {
+                let InstKind::Call {
+                    callee,
+                    is_asm,
+                    args,
+                    attrs,
+                    ..
+                } = &inst.kind
+                else {
+                    continue;
+                };
+                let site = CallSite::new(callee, callees, *is_asm, attrs, opts);
+                for (idx, arg) in args.iter().enumerate() {
+                    if !arg.is_ptr || !site.may_capture(idx, arg) {
+                        continue;
+                    }
+                    let Some(key) = field_key(arg.value.as_str()) else {
+                        continue;
+                    };
+                    for (slot, val) in &field_contents {
+                        if region_covers(&key, slot) {
+                            region_handoff.entry((bi, ii)).or_default().push(*val);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut copies: HashMap<&str, &str> = HashMap::new();
         for (bi, blk) in func.blocks.iter().enumerate() {
             for (ii, inst) in blk.instructions.iter().enumerate() {
@@ -1844,6 +1885,7 @@ impl<'a> Analysis<'a> {
                 maybe_replaced: &maybe_replaced,
                 slot_contents: &slot_contents,
                 frees_through: &frees_through,
+                region_handoff: &region_handoff,
                 realloc_links: &realloc_links,
                 callees,
                 opts,
@@ -1911,6 +1953,7 @@ impl<'a> Analysis<'a> {
             maybe_replaced,
             slot_contents,
             frees_through,
+            region_handoff,
             derefed: memory_access_values(func, callees, opts),
             preds,
             live_after,
@@ -1939,6 +1982,7 @@ impl<'a> Analysis<'a> {
             maybe_replaced: &self.maybe_replaced,
             slot_contents: &self.slot_contents,
             frees_through: &self.frees_through,
+            region_handoff: &self.region_handoff,
             realloc_links: &self.realloc_links,
             callees: self.callees,
             opts,
@@ -2716,6 +2760,9 @@ struct Transfer<'a> {
     maybe_replaced: &'a HashMap<String, String>,
     slot_contents: &'a HashMap<&'a str, &'a str>,
     frees_through: &'a HashMap<(usize, usize), Vec<(&'a str, &'a str, bool)>>,
+    /// The one pointer each stack-struct field within a handed-off region
+    /// holds, per call position; see `build`.
+    region_handoff: &'a HashMap<(usize, usize), Vec<&'a str>>,
     realloc_links: &'a HashMap<String, String>,
     callees: &'a HashMap<String, CalleeSummary>,
     opts: &'a CheckOptions,
@@ -2834,6 +2881,17 @@ impl Transfer<'_> {
                                 // nothing left to hand over.
                                 if let Some(stored) = self.slot_contents.get(arg.value.as_str()) {
                                     self.escape(stored, true, pos, state);
+                                }
+                                // The argument can address an ancestor of a
+                                // stack-struct field (`&mdb.obj` covers
+                                // `mdb.obj.complete_priv`): a callee that
+                                // may keep the region may keep, free, or
+                                // replace what any slot within it holds, so
+                                // those pointers go with it too.
+                                if let Some(stored) = self.region_handoff.get(&pos) {
+                                    for &s in stored {
+                                        self.escape(s, true, pos, state);
+                                    }
                                 }
                             }
                             continue;
@@ -3508,10 +3566,8 @@ fn resolve_stmt(di_locs: &HashMap<u32, DiLoc>, id: u32) -> Option<(u32, Option<u
     for _ in 0..8 {
         match di_locs.get(&cur) {
             Some(DiLoc {
-                line,
-                column,
-                scope,
                 inlined_at: Some(next),
+                ..
             }) => cur = *next,
             Some(DiLoc {
                 line,
@@ -5069,6 +5125,13 @@ fn field_alloca_of(key: &str) -> Option<&str> {
 /// overlaps every field of its own struct and nothing of another's — the
 /// `store i32 0` that initializes a plain scalar `alloca` is not a write to
 /// some other struct's field.
+/// Whether field-slot key `a` names a region covering the slot `b`: the same
+/// struct `alloca` and a path that is `b`'s prefix at a comma boundary
+/// (`&mdb.obj` — `…#0,0` — covers `mdb.obj.complete_priv` — `…#0,0,0,4`).
+fn region_covers(a: &str, b: &str) -> bool {
+    a == b || (b.starts_with(a) && b.as_bytes().get(a.len()) == Some(&b','))
+}
+
 fn field_paths_overlap(a: &str, b: &str) -> bool {
     let ((aa, ap), (ba, bp)) = match (a.split_once('#'), b.split_once('#')) {
         (Some(x), Some(y)) => (x, y),
