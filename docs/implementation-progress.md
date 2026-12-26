@@ -12,19 +12,19 @@ with a reason.
 
 ## Item status
 
-| Item | What                                                          | Status    | Branch                                                                                                         | PR      | Notes                                                                                                                                                                                                                               |
-| ---- | ------------------------------------------------------------- | --------- | -------------------------------------------------------------------------------------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo      | —                                                                                                              | —       | first item; enables the rest                                                                                                                                                                                                        |
-| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review | `kernel-err-bands`                                                                                             | #4      | PR open; netlink scan measured, see 2026-12-22 log                                                                                                                                                                                  |
-| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review | `kernel-slot-handoff`                                                                                          | #5      | PR open; see 2026-12-23 log                                                                                                                                                                                                         |
-| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review | `kernel-frees-through`                                                                                         | #6      | PR open; see 2026-12-23 log                                                                                                                                                                                                         |
-| K2c  | same-module frees hop (`destroy` → inner free)                | todo      | —                                                                                                              | —       | decide after K2b; may stay a harness-rules concern                                                                                                                                                                                  |
-| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-review | `kernel-field-flag`                                                                                            | #7      | fix + tests; 12 fixture rows in xtcp2                                                                                                                                                                                               |
-| K4   | W0001 only when the synthesized pointer is dereferenced       | in-review | `kernel-w0001-deref`                                                                                           | #9      | `Severity::Note`; W0001 split measured on all 4 scans                                                                                                                                                                               |
-| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-review | `kernel-stack-field-slots`, `kernel-asm-elementtype-args`, `kernel-postfree-publish`, `kernel-inline-stmt-key` | #10–#19 | #10: sysctl family measured clear (44 E0007 rows); #11: the atomics family was a parser bug — 9 E0007 rows; #12: the post-free publish, 2 rows + the quiet gate; #19: the inline-chain statement key — 54 rows; see 2026-12-26 logs |
-| K6   | E0003/E0004/E0006 aggregate idioms                            | todo      | —                                                                                                              | —       | reconcile against `feat/c-ownership-refinements` first                                                                                                                                                                              |
-| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo      | —                                                                                                              | —       | after K1–K3                                                                                                                                                                                                                         |
-| S3   | clippy in CI                                                  | todo      | —                                                                                                              | —       | any time                                                                                                                                                                                                                            |
+| Item | What                                                          | Status    | Branch                                                                                                                                  | PR      | Notes                                                                                                                                                                                                                                                                  |
+| ---- | ------------------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| S1   | clang-compiled fixture suite (seeds from `docs/probes/`)      | todo      | —                                                                                                                                       | —       | first item; enables the rest                                                                                                                                                                                                                                           |
+| K1   | IS_ERR / ZERO_OR_NULL_PTR error-band guard edges              | in-review | `kernel-err-bands`                                                                                                                      | #4      | PR open; netlink scan measured, see 2026-12-22 log                                                                                                                                                                                                                     |
+| K2a  | captured slot hands off its contents (`rt6_insert_exception`) | in-review | `kernel-slot-handoff`                                                                                                                   | #5      | PR open; see 2026-12-23 log                                                                                                                                                                                                                                            |
+| K2b  | frees-through-memory (`destroy(&w)`, NFS `rsi_free`)          | in-review | `kernel-frees-through`                                                                                                                  | #6      | PR open; see 2026-12-23 log                                                                                                                                                                                                                                            |
+| K2c  | same-module frees hop (`destroy` → inner free)                | todo      | —                                                                                                                                       | —       | decide after K2b; may stay a harness-rules concern                                                                                                                                                                                                                     |
+| K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-review | `kernel-field-flag`                                                                                                                     | #7      | fix + tests; 12 fixture rows in xtcp2                                                                                                                                                                                                                                  |
+| K4   | W0001 only when the synthesized pointer is dereferenced       | in-review | `kernel-w0001-deref`                                                                                                                    | #9      | `Severity::Note`; W0001 split measured on all 4 scans                                                                                                                                                                                                                  |
+| K5   | E0005 families → the E0007 publish residue (10 mechanisms)    | in-review | `kernel-stack-field-slots`, `kernel-asm-elementtype-args`, `kernel-postfree-publish`, `kernel-inline-stmt-key`, `kernel-region-handoff` | #10–#20 | #10: sysctl family measured clear (44 E0007 rows); #11: the atomics family was a parser bug — 9 E0007 rows; #12: the post-free publish, 2 rows + the quiet gate; #19: the inline-chain statement key — 54 rows; #20: the region hand-off — 6 rows; see 2026-12-26 logs |
+| K6   | E0003/E0004/E0006 aggregate idioms                            | todo      | —                                                                                                                                       | —       | reconcile against `feat/c-ownership-refinements` first                                                                                                                                                                                                                 |
+| S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo      | —                                                                                                                                       | —       | after K1–K3                                                                                                                                                                                                                                                            |
+| S3   | clippy in CI                                                  | todo      | —                                                                                                                                       | —       | any time                                                                                                                                                                                                                                                               |
 
 Cross-branch context at the time of writing: PR 3 (`kernel-leak-shapes`) is
 open; PRs 1–2 are drafts; `feat/c-ownership-refinements` (15 commits) and its
@@ -106,6 +106,49 @@ K2b branch: 1740 findings, 211 E0007, 1041 W0001 — byte-identical before and
 after K2b.
 
 ## Work log
+
+### 2026-12-26 — K5's ninth PR: the region hand-off (a stack-struct publish)
+
+The deferred triage slice from #19: `br_switchdev_mdb_notify`
+(net/bridge/br_switchdev.c:692, six E0007 rows). The function stores
+`complete_info = kmalloc_obj(...)` into the stack struct field
+`mdb.obj.complete_priv` (checker.rs:2890's escape-on-call branch looked up
+the argument in `slot_contents`, but that table only carries plain
+`alloca ptr` slots — K2a — so the stored pointer never escaped; the
+argument was `&mdb.obj`, an ancestor gep of the struct, and `kfree` runs
+only on `switchdev_port_obj_add`'s failure path (br_switchdev.c:711).
+
+The stack-struct fields already have place keys (`field_slot_key`, #10),
+and `field_contents` names the one pointer each such field holds. A
+callee that may keep a region may keep, free, or replace what any slot
+within it holds, so those pointers go with it the way the slot's own
+address does: `build` now records, per call position, the one pointer
+each covered field slot carries (`region_handoff`, position-indexed like
+`frees_through`), and the capture branch of the Transfer escapes each
+with `contents=true`. The ancestor test is the field-slot key's
+comma-boundary prefix (`region_covers`: `&mdb.obj` — `…#0,1` — covers
+`mdb.obj.complete_priv` — `…#0,1,0`); the exact form passes the field's
+own address and is covered by equality — passing a struct-field slot's
+address directly did not hand off before either.
+
+Measured against #19 (48df3d9) over the four scans: E0007 25→19 (nl3),
+31→25 (nlb), 83→83 (nfs3), 50→50 (ipr3); findings 3138→3132, 4291→4267,
+1642→1642, 4057→4057. The only rows gone are the six
+`br_switchdev_mdb_notify` rows, every other code byte-identical, zero
+new rows; the six adjudicated at source — the add call publishes
+`mdb.obj.complete_priv` on success and only the failure path frees.
+
+What I may have wrong: the map is position-insensitive like
+`slot_contents` — the hand-off fires at a call that runs before the store
+whose pointer it carries, so the ordering this corpus shows (store, then
+publish) is what makes it true in practice; and `region_covers` speaks
+only for the _stack_ fields' places (a heap object's region hand-off is
+the pre-existing `contents=true` cascade through `escape`). The
+`may_capture` gate keeps the rule off `nocapture`/`readonly` arguments.
+
+Gates: `cargo test --workspace` 73 green (was 72, `region_handoff`),
+`nix fmt`, `nix flake check`, xtcp2 selftests 22/0 + 12/0 against this
+tree.
 
 ### 2026-12-26 — the inline-chain statement key: one statement's arms, two distinct locations
 

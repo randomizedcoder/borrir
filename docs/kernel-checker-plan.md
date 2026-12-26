@@ -350,9 +350,21 @@ start), `br_multicast_list_adjacent`, `sf_setstate`,
 `test_fs_location_for_trunking`, `gss_stringify_acceptor`,
 `rpcrdma_mrs_create` and `unix_domain_find`'s kmalloc arms, every one of
 the 54 cleared rows adjudicated against source (publish, free, or NULL arm
-on every path), zero new rows. `br_switchdev_mdb_notify`'s 6 rows stay —
-its blocker is not the statement key; that family is the next triage
-slice.
+on every path), zero new rows. `br_switchdev_mdb_notify`'s 6 rows stayed
+— its blocker is not the statement key — and became the next slice:
+mechanism 10 (`kernel-region-handoff`, #20). The function stores
+`complete_info` into the stack-struct field `mdb.obj.complete_priv` and
+hands `&mdb.obj` — an ancestor of the field — to `switchdev_port_obj_add`,
+which may keep the region on success, so the pointer goes with it the
+way the slot's own address does. The escape-on-call hand-off looked up
+the exact argument register in `slot_contents` (plain `alloca ptr` slots
+only, K2a); the region rule records, per call position, the one pointer
+each covered stack-struct field slot carries (`field_contents`, #10's
+place keys; the ancestor test is the key's comma-boundary prefix,
+`region_covers`) and escapes it with `contents=true`. Measured vs #19:
+E0007 nl3 25→19, nlb 31→25, nfs3 83→83, ipr3 50→50 — exactly the six
+`br_switchdev_mdb_notify` rows, adjudicated at source (the add call
+publishes, the failure path frees), zero new rows.
 
 Original text below.
 
