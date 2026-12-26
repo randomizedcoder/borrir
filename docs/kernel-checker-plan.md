@@ -327,6 +327,33 @@ rcu_assign_pointer-vs-kfree, the hash-or-free races, `*bufp = buf`),
 every one of the 55 cleared rows adjudicated against source, zero new
 rows. The `-O0` field-reload rows (`br_vlan_add`'s pcpu roots, two
 `svc_rdma` rows) stay: the null test sees the load, not the phi.
+
+**Amended 2026-12-26: the per-row triage reached the list-family rows,
+and its first slice is done as the inline-chain statement key on
+`kernel-inline-stmt-key`** (#19). #15's same-statement rule compared raw
+`!dbg` ids, which never group an *inlined* statement's arms — `kzalloc_node`
+expands into six calls whose locations differ per inline line, and LLVM
+emits the outermost `DILocation` twice, a `distinct` copy per profiling arm
+with identical content. Sameness now keys on the statement the inline chain
+ends at (the parser keeps `!DILocation` entries; `resolve_stmt` walks
+`inlinedAt` to the outermost frame's `(line, column, scope)`; no table → the
+raw-id rule as before), so the merge phi's null test decides the arms'
+roots. The widening surfaced a **pre-existing** stale-parent false positive
+(verified on the stashed tree): a child stored into a container whose
+defining block re-executes is claimed on the container's failed-allocation
+arm because `held_roots` counts a NULL parent as never having been there —
+but the parent's register is NULL this iteration while the child sits in
+the earlier iteration's object. Guarded: all parents NULL and a parent
+defined on a cycle → no claim. Measured vs #18: E0007 nl3 37→25, nlb
+49→31, nfs3 107→83, ipr3 50→50 — `flow_limit_cpu_sysctl` (the triage's
+start), `br_multicast_list_adjacent`, `sf_setstate`,
+`test_fs_location_for_trunking`, `gss_stringify_acceptor`,
+`rpcrdma_mrs_create` and `unix_domain_find`'s kmalloc arms, every one of
+the 54 cleared rows adjudicated against source (publish, free, or NULL arm
+on every path), zero new rows. `br_switchdev_mdb_notify`'s 6 rows stay —
+its blocker is not the statement key; that family is the next triage
+slice.
+
 Original text below.
 
 The postfilter's `_e0005` refutes two shapes of "stack pointer escapes via

@@ -21,7 +21,7 @@ with a reason.
 | K2c  | same-module frees hop (`destroy` → inner free)                | todo      | —                                                                                    | —             | decide after K2b; may stay a harness-rules concern                                                                                                                                  |
 | K3   | heap-field flag guards (`udp_tunnel_nic_register`)            | in-review | `kernel-field-flag`                                                                  | #7            | fix + tests; 12 fixture rows in xtcp2                                                                                                                                               |
 | K4   | W0001 only when the synthesized pointer is dereferenced       | in-review | `kernel-w0001-deref`                                                                 | #9            | `Severity::Note`; W0001 split measured on all 4 scans                                                                                                                               |
-| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-review | `kernel-stack-field-slots`, `kernel-asm-elementtype-args`, `kernel-postfree-publish` | #10, #11, #12 | #10: sysctl family measured clear (44 E0007 rows); #11: the atomics family was a parser bug — 9 E0007 rows; #12: the post-free publish, 2 rows + the quiet gate; see 2026-12-24 log |
+| K5   | E0005 families → the E0007 publish residue (9 mechanisms)     | in-review | `kernel-stack-field-slots`, `kernel-asm-elementtype-args`, `kernel-postfree-publish`, `kernel-inline-stmt-key` | #10–#19 | #10: sysctl family measured clear (44 E0007 rows); #11: the atomics family was a parser bug — 9 E0007 rows; #12: the post-free publish, 2 rows + the quiet gate; #19: the inline-chain statement key — 54 rows; see 2026-12-26 logs |
 | K6   | E0003/E0004/E0006 aggregate idioms                            | todo      | —                                                                                    | —             | reconcile against `feat/c-ownership-refinements` first                                                                                                                              |
 | S2   | checker facts on the diagnostic (JSON `facts` / `--explain`)  | todo      | —                                                                                    | —             | after K1–K3                                                                                                                                                                         |
 | S3   | clippy in CI                                                  | todo      | —                                                                                    | —             | any time                                                                                                                                                                            |
@@ -107,6 +107,79 @@ after K2b.
 
 ## Work log
 
+### 2026-12-26 — the inline-chain statement key: one statement's arms, two distinct locations
+
+The K5 per-row triage reached `flow_limit_cpu_sysctl` (net/core/sysctl_net_core.c:276,
+six E0007 rows). The kzalloc there expands into **six** calls — the
+alloc-profiling `if` times the size split — and #15's same-statement rule
+compares raw `!dbg` ids, which never group them: the arms' locations differ per
+inline line (`_kmalloc_node_noprof`'s large/cache/plain arms at their own
+lines), and LLVM emits the outermost `DILocation` **twice**, a `distinct` copy
+per profiling arm with identical content — same statement, different ids. The
+merge phi's null test was therefore refused, and the loop carried the merge
+as live at the return (`other=true` under `BORRIR_DEBUG_NT=1`).
+
+The fix keys sameness on the statement the inline chain ends at. The parser
+now keeps the module's `!DILocation` entries (`Module.di_locs`), and
+`resolve_stmt` walks each arm's `inlinedAt` chain to the outermost frame's
+`(line, column, scope)`; `same_statement` groups arms by key, falling back
+to the raw-id rule when the chain does not resolve (no metadata table — the
+pre-resolution behavior). The guard, the refinement, and the either-or kill
+all read the widened map, so the failed-allocation arm now proves the arms'
+roots never happened.
+
+The widening surfaced a **pre-existing** false positive, verified on the
+stashed tree before any of this PR's code: a child stored into a container
+whose defining block re-executes is claimed on the container's
+failed-allocation arm because `held_roots` counts a NULL parent as never
+having been there — but the parent's register is NULL *this iteration* while
+the child sits in the earlier iteration's object, which that path handed off
+(`unix_domain_find`'s kstrdup under the auth-domain loop; `auth_domain_lookup`
+never returns NULL after a successful insert, so the abstract path is
+unreachable). The guard: when every parent is NULL at the view and a parent's
+defining block is on a CFG cycle, the join cannot say the child lost its
+holder, so no leak is claimed from the NULL alone. Distilled probe
+(`%c` under `@take`): claimed pre-change, clean after, and the
+never-stored control keeps its row.
+
+Fixtures: `tests/ir/inline-arms.ll` (`@inline_arms_loop` — the two `distinct`
+copies of one statement — clean; `@inline_arms_leak` — an exit from the body
+before the publish — keeps all four rows; `@inline_two_statements` — the
+second group chained to a different line — keeps its rows) and
+`tests/ir/stale-parent-child.ll` (`@stale_parent_child` clean,
+`@stale_parent_live_child` keeps its row).
+
+Measured vs #18 (`/tmp/*-k7-m8` → `/tmp/*-k7-m9`, scan script
+`/tmp/m9-scans.sh`): E0007 nl3 37→25, nlb 49→31, nfs3 107→83, ipr3 50→50;
+every other code byte-identical; zero new rows. The first nfs3 run showed one
+new row — `unix_domain_find`'s `%293`, the stale-parent shape above — and the
+guard removed it, taking nfs3 to −24. All 54 cleared rows adjudicated against
+source — every path discharges the root its own way:
+`flow_limit_cpu_sysctl` (`rcu_assign_pointer(sd->flow_limit, cur)` or the
+NULL arm), `br_multicast_list_adjacent` (`list_add` to the caller's list or
+the NULL arm), `sf_setstate` (`rcu_assign_pointer(pmc->tomb, dpsf)` or
+`continue`), `test_fs_location_for_trunking` (the `xprt_args` slot hand-off
+plus `kfree`, or the NULL arm — the either-or walk's third arm now decides),
+`gss_stringify_acceptor` (returned, `kfree` on the retry and ctx-gone paths,
+or the NULL arm), `rpcrdma_mrs_create` (`rpcrdma_mr_push` into the caller's
+buffer, `kfree`, or the NULL arm), `unix_domain_find` (`auth_domain_lookup`
+hand-off, the release, or the NULL arm).
+
+What I may have wrong: the statement key assumes one allocation statement per
+`(line, column, scope)` — a macro expansion whose arms collapse to the
+invocation site could share a key and over-refine; the corpora compile with
+one statement per line, verified for every cleared row, but a new corpus
+should re-check. The stale-parent guard speaks only for all-NULL parents (a
+stale child whose parent reads Freed or MaybeFreed still claims) and anchors
+on the parent's re-execution, not the store's; a child defined outside the
+cycle and stored inside it is guarded via the parent anchor, which is the
+sound direction (the register's per-iteration state is exactly what makes the
+NULL untrustworthy) but is not the tightest possible condition.
+
+Gates: `cargo test --workspace` 72 green (was 70), `nix fmt`, `nix flake
+check`, xtcp2 selftests 22/0 + 12/0 against this tree, probe matrix unchanged
+outside the adjudicated files.
+
 ### 2026-12-26 — the deferred either-or PR: discharged on every path
 
 Mechanism 2, the family K5 kept deferring: `join(Escaped, Freed) →
@@ -132,7 +205,7 @@ arm reads the existing `null_tests` map, so the same guards decide
 which tests are discharges: the phi-merge form
 (`%.0 = phi [%9,%22],[%30,%29]` null-tested) is the witnessed shape and
 passes because #15's same-statement rule already treats the arms as one
-allocation. A first cut that killed the NULL arm of *any* prov carrier's
+allocation. A first cut that killed the NULL arm of _any_ prov carrier's
 null test was unsound — a gep or a mixed phi (`phi [%p,%use],[null,%reset]`)
 can be NULL while the root it carries is live — and measured the same
 −26 before the tightening, so the sound version (the `null_tests`
