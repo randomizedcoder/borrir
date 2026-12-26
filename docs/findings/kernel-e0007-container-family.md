@@ -712,3 +712,32 @@ The E0007 remainder after this slice (nl3: 15): the 2-row families
 (`rps_sock_flow_sysctl`, `rtnl_create_link`,
 `ptr_ring_resize_multiple_bh_noprof`). nlb adds `udp_tunnel_nic_alloc`,
 `fib_trie_unmerge`, `fib_create_info` (2 each).
+
+Part 13 — the errout merge (K5 slice 4, #22, 2026-12-26): the
+`em_meta_change` tail (net/sched/em_meta.c:956, 2 rows) is measured
+clear. The function is the kernel's `goto errout` pattern: the error
+arms merge their error codes into one `phi` (`%.055`) and the merge
+block branches on it before the return (`if (err && meta)
+meta_delete(meta)`). The join reads (Live, Escaped, Null) for the
+kzalloc, settles on Live, and the err==0 edge to the return carries it —
+an edge only the published arm (`m->data = (unsigned long)meta`) can
+take, since every other arm's error code is nonzero. The every-path-cover
+walk is CFG-level, so the error arm's spurious hop onto the success
+edge kept the claim alive. The walk now tracks a constant-arms `phi`'s
+zero-ness the way it tracks a pointer's NULL-ness (crossing an edge
+into the `phi`'s block records the incoming's zero-ness; `null` and
+integer literals count, a register is an unknown value), and a `ZeroTest`
+branch on such a `phi` refuses the edges its recorded arm cannot take.
+Measured vs #21: E0007 15→13 (nl3), 21→19 (nlb), 83→83 (nfs3), 50→50
+(ipr3) — exactly the two rows, adjudicated at source (the publish,
+`meta_delete`, or the kzalloc NULL arm), zero new rows. Boundary: only
+`ZeroTest` branches are refined (`!= 0` / `== 0`); an err==(-22)
+comparison stays conservative, and a `phi` forwarding another records
+nothing.
+
+The E0007 remainder after this slice (nl3: 13): the 2-row families
+(`u32_change`, `ila_add_mapping`, `pktgen_add_device`,
+`bpf_convert_filter`, `br_vlan_add`) and the 1-row leftovers
+(`rps_sock_flow_sysctl`, `rtnl_create_link`,
+`ptr_ring_resize_multiple_bh_noprof`). nlb adds `udp_tunnel_nic_alloc`,
+`fib_trie_unmerge`, `fib_create_info` (2 each).
