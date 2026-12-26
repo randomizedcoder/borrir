@@ -579,3 +579,72 @@ defect; the E0007 on top was this merge artifact).
 
 Inventory rows resolved: mechanism 2 (part 1's row 2) — the named
 witnesses and the publish-edge-vs-skip-edge form both discharge.
+
+## Measured clear, part 10 (2026-12-26, after `kernel-inline-stmt-key` #19)
+
+The per-row triage of the list-family remainder started at
+`flow_limit_cpu_sysctl` (sysctl_net_core.c:276, 6 rows) and found the
+third same-statement variant: #15 grouped arms that share one raw `!dbg`
+id; an *inlined* statement's arms never share one. `kzalloc_node`
+expands into six calls (the alloc-profiling `if` times the size split)
+whose locations differ per inline line — `_kmalloc_node_noprof`'s
+large/cache/plain arms — and LLVM emits the outermost `DILocation`
+twice, a `distinct` copy per profiling arm with identical content, so
+the raw ids never group. The merge phi's null test was refused
+(`other=true` under `BORRIR_DEBUG_NT=1`), and the loop carried the
+merge as live at the return. The rule now keys sameness on the
+statement the inline chain ends at — the parser keeps the module's
+`!DILocation` entries, `resolve_stmt` walks `inlinedAt` to the
+outermost frame's `(line, column, scope)`, and no table falls back to
+the raw-id rule.
+
+Measured vs #18 (`/tmp/*-k7-m8` → `/tmp/*-k7-m9`): E0007 nl3 37→25,
+nlb 49→31, nfs3 107→83, ipr3 50→50 — 54 rows, zero new, every other
+code byte-identical. Cleared and adjudicated at source — every path
+publishes, frees, or takes the NULL arm:
+
+- `flow_limit_cpu_sysctl` (sysctl_net_core.c:276, 6 rows, the witness):
+  `rcu_assign_pointer(sd->flow_limit, cur)` or the `if (!cur)` arm.
+- `br_multicast_list_adjacent` (br_multicast.c:5026, 6): `list_add` to
+  the caller's `br_ip_list` or the `if (!entry)` arm.
+- `sf_setstate` (igmp.c:2236, 6): `rcu_assign_pointer(pmc->tomb, dpsf)`
+  or `continue`; mechanism 1's note said these 6 stay — corrected
+  below.
+- `test_fs_location_for_trunking` (nfs4proc.c:4085, 6): the
+  `xprt_args` stack slot hands the servername off with `&xprt_args`,
+  then `kfree(servername)` — the either-or walk's NULL-arm kill now
+  decides because the kmalloc arms group.
+- `gss_stringify_acceptor` (auth_gss.c:1435, 6): returned, `kfree` on
+  the retry and ctx-gone paths, or the NULL arm.
+- `rpcrdma_mrs_create` (verbs.c:857, 6): `rpcrdma_mr_push` into the
+  caller's buffer, `kfree(mr)`, or the NULL arm — the same kzalloc_node
+  arms as the witness.
+- `unix_domain_find` (svcauth_unix.c:59, 6): `auth_domain_lookup`
+  hands `&new->h` off, the release path frees, or the NULL arm.
+
+The widening surfaced a **pre-existing** false positive, verified on
+the stashed tree before any of the PR's code: a child stored into a
+container whose defining block re-executes is claimed on the
+container's failed-allocation arm, because `held_roots` counts a NULL
+parent as never having been there — but the parent's register is NULL
+*this iteration* while the child sits in the earlier iteration's
+object, which that path handed off. `unix_domain_find`'s kstrdup
+(`%293`) was the corpus instance (`auth_domain_lookup` never returns
+NULL after a successful insert, so the abstract path is unreachable);
+a distilled probe (`%c` under `@take`) claimed pre-change and is the
+fixture's clean case now. The guard: every parent NULL at the view and
+a parent defined on a CFG cycle → the join cannot say the child lost
+its holder, so no leak is claimed from the NULL alone. A
+never-stored control keeps its row.
+
+Honest boundary (part 10): `br_switchdev_mdb_notify`'s 6 rows stay —
+its `kmalloc_obj` arms share the blocker elsewhere (the stack-struct
+publish through `mdb.obj.complete_priv`, not the statement key), and it
+is the next triage slice. The statement key assumes one allocation
+statement per `(line, column, scope)`; macro expansions that collapse
+to the invocation site could share a key and over-refine — the
+adjudicated rows all compile one statement per line.
+
+Inventory rows resolved: mechanism 9's tail takes the seven functions
+above; mechanism 1's note ("`sf_setstate` 6 stay") is corrected —
+they were the inline-chain arms, not the post-free publish.
