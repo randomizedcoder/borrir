@@ -107,6 +107,120 @@ after K2b.
 
 ## Work log
 
+### 2026-12-24 — K5's fifth PR: the crossed publish
+
+Mechanism 5's note blamed the `DEBUG_LIST` add-valid guard
+(`__list_add_valid_or_report`), and that diagnosis is now corrected: the
+guard is real (the WARN-and-skip `include/linux/list.h:69` shape), but it
+is not what held the witness rows. The `returns: "true"` rules fact is
+implemented end-to-end and folds correctly — `BORRIR_DEBUG_FOLD` showed
+`%312 = Some(true)`, the false edge never joins — yet
+`tcf_chain0_head_change_cb_add` kept all 6 rows without the guard.
+Bisecting shapes (the plain phi publish, phi-of-phis, multi-block arms,
+two-level phis — all clean) isolated the real mechanism, the **crossed
+publish** (`net/sched/cls_api.c:928-971`):
+
+```c
+mutex_lock(&block->lock);
+if (chain0) tcf_chain_hold(chain0);
+else        list_add(&item->list, &block->chain0.filter_chain_list);
+mutex_unlock(&block->lock);
+if (chain0) { ... list_add(&item->list, &chain0->filter_chain_list); ... }
+```
+
+Both arms publish, but they publish around the join: the first arm's
+hand-off and the second arm's not-yet state merge at the `if (chain0)`
+join (`join(Escaped, Live) = Live` — correct per-may semantics), so the
+first hand-off is washed out of the merged state; the second arm's
+hand-off covers only its own arm; the return join then sees (Live,
+Escaped) → Live → E0007. Every concrete path publishes. `/tmp/m5-shape10.ll`
+(a 6-block repro) fires; with the second publish dropped it is a real
+leak and still fires.
+
+The fix is an E0007 refinement, not a lattice change — `join(Escaped,
+Live) = Live` is the honest per-may answer, and making the hand-off
+sticky would hide real leaks. `escaped_on_every_path` asks the path
+question the merged state cannot: *does every path from the allocation to
+this return edge pass a block where `escape` actually handed the root
+off?* Three pieces make it sound:
+
+- **The sites are the checker's own decisions** — `escape` records its
+  block when it fires (`escape_sites`); the fixpoint gets a throwaway
+  cell, and `check` first sweeps the converged states so the set is
+  complete before any return is judged. A publish the checker refused —
+  the quiet gate (#12), a hand-off through a NULL phi — is not a site,
+  so #12's pinned rows stay.
+- **The claim is per return edge, not per return block** — `return_views`
+  already splits a `ret`'s state per incoming edge; the walk ends at the
+  Live view's own edge (`via`), so a return's ENOMEM edge (where the
+  null test zeroed the roots and no leak is claimed) cannot supply the
+  leak path.
+- **The walk takes only hops a concrete execution could** — a `br` whose
+  condition is a `PtrNullCmp` decides the tested pointer's NULL-ness, so
+  the spurious CFG path (the `chain0 != NULL` arm of the first test, the
+  `chain0 == NULL` arm of the second) is refused: both tests read the
+  same SSA register `%297`, and one value cannot be NULL and non-NULL.
+  Correlation is exact-register null tests only (no copies, no integer
+  tests — documented limitation); the walk is budgeted (8192 states)
+  and past the budget reports *reachable*, so a row fires rather than
+  being suppressed on a guess.
+
+Fixtures: `tests/ir/crossed-publish.ll` (the re-tested-pointer publish
+clean; the second-publish-dropped and two-different-pointers controls
+keep their rows) and `tests/ir/true-guard.ll` (the `borrir.true` fold
+clean; the same shape without the attribute keeps its row). 65 tests,
+`nix fmt`, `nix flake check` green; probes unchanged; both xtcp2
+selftests pass with the local borrir overridden in (kernel 22/0 — the
+`returns: "true"` rows are pinned there too — iproute2 12/0 — the
+iproute2 selftest must run as its nix derivation,
+`nix build .#borrir-selftest-iproute2 --override-input borrir
+path:…`; a hand-run clang-21 compile of `cases.c` misses
+`printed_leak`'s row for environment reasons, not checker ones).
+
+Measured (all four scans, new binary + the 13-row rules with the
+`returns: "true"` fact; base = #9 `556de63`):
+
+| scan | #13 state | now | delta |
+| ---- | --------- | --- | ----- |
+| nl3  | 85        | 79  | −6: exactly the witness's 6 rows |
+| nlb  | 109       | 103 | −6: the same 6 rows (`net/` is nl3's subset here) |
+| nfs3 | 137       | 136 | −1: `bl_open_path` — see below |
+| ipr3 | 54        | 54  | 0 |
+
+0 new rows on all four. `bl_open_path`'s row (`fs/nfs/blocklayout/dev.c:387`)
+cleared as a true positive of the refinement: `devname` is passed to
+`bdev_file_open_by_path` on both `tsk_is_kthread` arms (each arm's call is
+a site), and the `__free(kfree)` cleanup frees it at scope exit anyway —
+`include/linux/cleanup.h`. The remaining list-family rows (the note's
+`br_switchdev_mdb_notify`, `br_multicast_list_adjacent`,
+`cache_do_upcall`, …) are not this mechanism — triage per row in a
+follow-up.
+
+## "What I may have wrong"
+
+- The walk counts paths through recorded escape blocks at block
+  granularity: a block where `escape` fired for the *merged* state is
+  counted for every path through it, including a path whose own state at
+  that point was Null. Such a path claims no leak either way, so the
+  unsound direction needs a path where the root is Live, the checker
+  fired, and the hand-off still didn't discharge it — I cannot construct
+  one, but the granularity is coarser than the state logic.
+- Recording happens per converged sweep; the fixpoint deliberately
+  records nothing (its states are intermediate). If a hand-off fires only
+  under a pre-convergence state, it would not be recorded — that costs a
+  suppression (a row fires), never a false clear.
+- Correlation covers `PtrNullCmp` conditions on the same SSA register
+  only. `icmp eq ptr`-style or copy-chained re-tests fold nothing, and
+  the crossed rows behind those keep firing — the nfs3 family table in
+  the findings note has candidates for exactly that.
+- The `returns: "true"` rules fact has no measured rows of its own in
+  this PR: with the crossed-publish fix in place the witness clears
+  *without* the rule (the skip edge's state, not its existence, is what
+  the join washes), so the fact is pinned by fixtures (`true-guard.ll`)
+  and the folded-IR probe only. If a later triage finds it inert on the
+  corpus, dropping the rules row is a rules-file change, not a checker
+  change.
+
 ### 2026-12-24 — K5's fourth PR on `kernel-container-teardown`
 
 Mechanism 7 (container teardown: the err-path free of a parent or of a

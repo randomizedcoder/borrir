@@ -62,6 +62,12 @@ pub struct PtrAttrs {
     /// The callee does not keep the pointer after the call returns (`nocapture`, or
     /// `captures(none)` as LLVM 21 spells it). Read only by `CheckOptions::escape_on_call`.
     pub nocapture: bool,
+    /// The callee returns a known-constant `i1` true (`"borrir.true"` on the
+    /// declaration). A rules fact for guards whose false arm is a report path
+    /// (the kernel's `__list_add_valid_or_report`): the fact folds a branch on
+    /// the call's result to its true edge. A function attribute, not a
+    /// parameter one; `PtrAttrs` is the module-wide attribute vocabulary.
+    pub returns_true: bool,
     pub owned: bool,
     pub moves: bool,
     pub frees: bool,
