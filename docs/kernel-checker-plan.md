@@ -366,6 +366,25 @@ E0007 nl3 25→19, nlb 31→25, nfs3 83→83, ipr3 50→50 — exactly the six
 `br_switchdev_mdb_notify` rows, adjudicated at source (the add call
 publishes, the failure path frees), zero new rows.
 
+Mechanism 11 (`kernel-tagged-image`, #21), the third triage slice:
+`store_rps_dev_flow_table_cnt`'s four rows — the allocation is tagged
+(`tag_ptr |= (ilog2(mask) + 1)`) and published through an inline-asm
+`xchg`. Three links each broke #16's tagged-pointer publish: the tag
+`or` killed provenance (now derived when exactly one side carries it —
+the tag fits bits the allocation's alignment keeps zero; two images
+or-ed together mix pointers and derive nothing); the tagged value rode
+integer phis (the `Phi` arm's `is_ptr` requirement dropped — an
+incoming without provenance contributes nothing, like a pointer phi's
+`null` arm); and the asm's publishing operand is an integer the Call
+case skipped (a callee that may keep the image keeps the allocation —
+the capture branch reads it; a frees or moves rule still names a
+pointer). Measured vs #20: E0007 nl3 19→15, nlb 25→21, nfs3 83→83,
+ipr3 50→50 — exactly the four rows, adjudicated at source (the `xchg`
+publishes, the tag-misaligned arm `kvfree`s, the NULL arm skips), zero
+new rows. `rps_sock_flow_sysctl`'s one row stays — the publish is
+guarded by `tag != old` and the skip edge needs allocation-freshness
+reasoning, the join `@asm_cmpxchg_maybe` pins for the pointer form.
+
 Original text below.
 
 The postfilter's `_e0005` refutes two shapes of "stack pointer escapes via
