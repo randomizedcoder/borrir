@@ -204,7 +204,13 @@ Two reclassifications from that read, both corrections to this note:
   loop's iteration count is opaque). Clearing this one function needs
   the named-callee `proc_do*` field-stability fact the errata above
   removed for the other three — or the mechanism-2 maybe-escape
-  refinement.
+  refinement. **Resolved in #17 (`kernel-procdo-readonly`): the
+  `proc_do*` handlers take the table `const struct ctl_table *`
+  (kernel/sysctl.c:179), so the rule grants the table parameter the
+  real `readonly` attribute and the calls-over-the-address collections
+  skip an argument the callee receives read-only; the store into
+  `tbl.data` survives `proc_dostring(&tbl)` and the `kfree` reload
+  names it — nlb 87→81, zero new rows.**
 
 ## Measured clear, part 3 (2026-12-24, after `kernel-postfree-publish` #12)
 
@@ -439,3 +445,62 @@ iproute2 **54 → 54** — `em_text_change`'s 6 and `em_canid_change`'s 2,
 both the same idiom and both adjudicated (the destroy paths kfree the
 reloaded pointer). Zero new rows; the `em_text` destroy side's six
 `W0001`s stay as the reminder that the reader half is unchecked.
+
+
+## Known boundary, part 8 (2026-12-26, after `kernel-procdo-readonly` #17)
+
+The **enclosing-object reach of a sub-object argument is unmodeled**:
+a call that takes `&ctx.ctx` — a pointer to one field of the struct —
+can rewrite any other field through `container_of` (this is how
+`iterate_dir(&ctx.ctx)` comes to write `ctx.names` via the actor,
+fs/nfsd/nfs4recover.c `nfsd4_list_rec_dir`), but the
+calls-over-the-address collection records it only for paths that
+overlap the argument's own bytes (`field_paths_overlap`,
+`4.0` vs `4.1.0` → no hit).
+
+Why nothing bites today: the list-walk shapes' own guard call
+`list_is_head(&entry->list, &ctx.names)` overlaps the head field and
+blocks its loads, and `list_is_head` is module-internal so #17's
+declare-only `readonly` skip does not un-record it. The boundary was
+*exposed* during #17 by the first cut (honoring `readonly` on
+in-module callees too): LLVM's function-attrs infers `readnone` on
+`list_is_head`, the guard stopped blocking, and `nfsd4_list_rec_dir`
+grew E0002/E0008 rows built on the initializer's self-pointer
+reaching the walk phis — measured +11/+12 on nfs3, reverted by the
+declare-only scoping.
+
+Measured cost of closing it properly (blocking all fields of the
+struct alloca for any argument into it): nfs3's 6 pre-existing
+`nfsd4_list_rec_dir` E0008 rows clear (they rest on the same
+initializer leak), but 7 new E0007 rows appear —
+`nfs4_call_sync(..., &res.seq_res, ...)` receives a sibling sub-object
+of the `res` struct and does not actually write `res.fattr` /
+`res.falloc_fattr`, so the `kfree(res.fattr)` reload stops naming the
+store: `_nfs4_proc_link` (fs/nfs/nfs4proc.c:5164),
+`_nfs42_proc_fallocate` (fs/nfs/nfs42proc.c:104), `_nfs42_proc_clone`
+(:1335), `_nfs42_proc_removexattr` (:1430), `_nfs42_proc_setxattr`
+(:1491), `_nfs41_proc_fsid_present` (fs/nfs/nfs4proc.c:8341),
+`_nfs40_proc_fsid_present` (fs/nfs/nfs40proc.c:255) — net +1 on nfs3.
+Same-shape callees, no discriminator single-TU: deferred as its own
+item; fixtures drafted in `/tmp/m7w/subobject-fixtures.ll`.
+
+## Measured clear, part 8 (2026-12-26, after `kernel-procdo-readonly` #17)
+
+Mechanism 8's residue. `proc_tcp_fastopen_key` (net/ipv4/
+sysctl_net_ipv4.c:293) — the sibling shapes cleared in #10 because a
+fill callee's argument escaped the roots before `proc_dostring(&tbl)`;
+this function has no fill callee, so the only always-taken hand-off
+was the `kfree(tbl.data)` reload, blocked by the whole-struct
+`proc_dostring(&tbl)` call. The fact: the `proc_do*` handlers take the
+table `const struct ctl_table *` (kernel/sysctl.c:179 —
+`_proc_do_string(table->data, table->maxlen, ...)` reads the fields,
+never assigns them), so the rule grants the table parameter the real
+`readonly` attribute (`ownership.py`'s `"readonly": [N]` rule key)
+and the collections skip an argument the callee receives read-only —
+declare-only (`!has_body`; in-module callees' writes are the checker's
+own to judge).
+
+Measured against #16's state: netlink broad **87 → 81** (the 6 rows:
+%30/%137/%139/%171/%278/%280 — one `kmalloc` statement's
+alloc-profiling arms), netlink canonical / NFS / iproute2
+**byte-identical**, zero new rows.
