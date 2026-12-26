@@ -331,7 +331,7 @@ rows. The `-O0` field-reload rows (`br_vlan_add`'s pcpu roots, two
 **Amended 2026-12-26: the per-row triage reached the list-family rows,
 and its first slice is done as the inline-chain statement key on
 `kernel-inline-stmt-key`** (#19). #15's same-statement rule compared raw
-`!dbg` ids, which never group an *inlined* statement's arms — `kzalloc_node`
+`!dbg` ids, which never group an _inlined_ statement's arms — `kzalloc_node`
 expands into six calls whose locations differ per inline line, and LLVM
 emits the outermost `DILocation` twice, a `distinct` copy per profiling arm
 with identical content. Sameness now keys on the statement the inline chain

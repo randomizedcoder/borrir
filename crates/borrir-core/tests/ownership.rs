@@ -153,6 +153,32 @@ fn stale_parent_child() {
 }
 
 #[test]
+fn region_handoff() {
+    // A pointer stored into a stack-struct field goes with the region a call
+    // may keep even when the call's argument addresses an ancestor of the
+    // field (`br_switchdev_mdb_notify` stores `complete_info` into
+    // `mdb.obj.complete_priv` and hands `&mdb.obj` to
+    // `switchdev_port_obj_add`): a callee that may keep the region may keep,
+    // free, or replace what any slot within it holds, so the stored pointer
+    // escapes with contents. The ancestor test is the field-slot key's
+    // comma-boundary prefix, and the exact form passes the field's own
+    // address. The leak control never publishes — a stack slot is no holder
+    // at return — and the sibling control stores into another object, which
+    // the region does not cover; both keep their rows.
+    check_fixture_opts(
+        include_str!("ir/region-handoff.ll"),
+        &CheckOptions {
+            escape_on_call: true,
+            ..CheckOptions::default()
+        },
+        &[
+            ("@region_handoff_leak", "E0007"),
+            ("@region_handoff_sibling", "E0007"),
+        ],
+    );
+}
+
+#[test]
 fn either_or_publish() {
     // The kernel's either-or: the race's winner publishes the allocation and
     // its loser frees it, and the join reads (Escaped, Freed) as MaybeFreed.
