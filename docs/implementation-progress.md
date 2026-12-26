@@ -170,8 +170,9 @@ clean; the second-publish-dropped and two-different-pointers controls
 keep their rows) and `tests/ir/true-guard.ll` (the `borrir.true` fold
 clean; the same shape without the attribute keeps its row). 65 tests,
 `nix fmt`, `nix flake check` green; probes unchanged; both xtcp2
-selftests pass with the local borrir overridden in (kernel 20/0,
-iproute2 12/0 — the iproute2 selftest must run as its nix derivation,
+selftests pass with the local borrir overridden in (kernel 22/0 — the
+`returns: "true"` rows are pinned there too — iproute2 12/0 — the
+iproute2 selftest must run as its nix derivation,
 `nix build .#borrir-selftest-iproute2 --override-input borrir
 path:…`; a hand-run clang-21 compile of `cases.c` misses
 `printed_leak`'s row for environment reasons, not checker ones).
