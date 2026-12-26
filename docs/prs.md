@@ -1,0 +1,1 @@
+- **#16** `kernel-same-statement-arms` → `kernel-tagged-field`: K5 mechanism 6 — the tagged-pointer publish (`m->data = (unsigned long) tm`): `ptrtoint` keeps provenance, Store accepts a provenance-carrying value. nl3 71→63, nlb 95→87 (em_text 6 + em_canid 2), zero new rows.
