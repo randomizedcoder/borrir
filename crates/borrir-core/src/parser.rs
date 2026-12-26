@@ -2,8 +2,8 @@
 //! and `borrIR` ownership attributes/metadata.
 
 use crate::ast::{
-    BasicBlock, CallArg, Function, FunctionDecl, Global, InstKind, Instruction, IntComparison,
-    Module, Param, PointerLayout, PtrAttrs, Span,
+    BasicBlock, CallArg, DiLoc, Function, FunctionDecl, Global, InstKind, Instruction,
+    IntComparison, Module, Param, PointerLayout, PtrAttrs, Span,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +214,14 @@ pub fn parse_module(source: &str) -> Result<Module, Vec<ParseError>> {
                 blocks,
                 span: decl.span,
             });
+            continue;
+        }
+
+        if let Some(rest) = code.strip_prefix('!')
+            && let Some((id, loc)) = parse_di_location(rest)
+        {
+            module.di_locs.insert(id, loc);
+            i += 1;
             continue;
         }
 
@@ -557,6 +565,45 @@ fn is_terminator(kind: &InstKind) -> bool {
         InstKind::Call { edges, .. } => !edges.is_empty(),
         _ => false,
     }
+}
+
+/// A `!N = [distinct] !DILocation(...)` entry: the inline frame a `!dbg`
+/// reference names. Only the statement-key fields are kept; anything else in
+/// the entry (or any other `!` metadata line) returns `None` and is skipped
+/// as before.
+fn parse_di_location(rest: &str) -> Option<(u32, DiLoc)> {
+    let (id, rhs) = rest.split_once('=')?;
+    let id = id.trim().parse().ok()?;
+    let rhs = rhs.trim();
+    let rhs = rhs.strip_prefix("distinct ").unwrap_or(rhs);
+    let rhs = rhs.strip_prefix("!DILocation(")?;
+    let rhs = rhs.strip_suffix(')')?;
+    let mut line = None;
+    let mut column = None;
+    let mut scope = None;
+    let mut inlined_at = None;
+    for field in rhs.split(',') {
+        let Some((key, value)) = field.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "line" => line = value.parse().ok(),
+            "column" => column = value.parse().ok(),
+            "scope" => scope = value.strip_prefix('!').and_then(|n| n.parse().ok()),
+            "inlinedAt" => inlined_at = value.strip_prefix('!').and_then(|n| n.parse().ok()),
+            _ => {}
+        }
+    }
+    Some((
+        id,
+        DiLoc {
+            line: line?,
+            column,
+            scope: scope?,
+            inlined_at,
+        },
+    ))
 }
 
 fn is_valid_top_level_directive(code: &str) -> bool {

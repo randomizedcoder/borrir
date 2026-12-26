@@ -107,6 +107,52 @@ fn same_statement_arms() {
 }
 
 #[test]
+fn inline_arms() {
+    // One inlined allocation statement (`kzalloc_node` → the size arms under
+    // the alloc-profiling `if`) expands into calls whose `!dbg` locations
+    // differ per inline line, with LLVM emitting the outermost location twice
+    // — a `distinct` copy per profiling arm, identical content, distinct ids.
+    // The raw ids never grouped the arms, so the merge phi's null test was
+    // refused and the loop carried the merge as live at the return. The
+    // statement the inline chain ends at decides sameness, so the null test
+    // decides the arms' roots. The leak control exits the body before the
+    // publish while the merge is non-NULL, and the two-statements control
+    // chains the second group elsewhere; both keep their rows.
+    check_fixture(
+        include_str!("ir/inline-arms.ll"),
+        &[
+            ("@inline_arms_leak", "E0007"),
+            ("@inline_arms_leak", "E0007"),
+            ("@inline_arms_leak", "E0007"),
+            ("@inline_arms_leak", "E0007"),
+            ("@inline_two_statements", "E0007"),
+            ("@inline_two_statements", "E0007"),
+            ("@inline_two_statements", "E0007"),
+            ("@inline_two_statements", "E0007"),
+        ],
+    );
+}
+
+#[test]
+fn stale_parent_child() {
+    // A container whose defining block re-executes in a loop holds a child
+    // from an earlier iteration, and the container's failed-allocation arm is
+    // the only ret view that still carries the child. `held_roots` counts a
+    // NULL parent as never having been there, which claims the child on that
+    // arm — but the parent's register is NULL this iteration while the child
+    // sits in the object the path handed off in the earlier one. The control
+    // never stores its child, so the child is plain live and keeps its row.
+    check_fixture_opts(
+        include_str!("ir/stale-parent-child.ll"),
+        &CheckOptions {
+            escape_on_call: true,
+            ..CheckOptions::default()
+        },
+        &[("@stale_parent_live_child", "E0007")],
+    );
+}
+
+#[test]
 fn either_or_publish() {
     // The kernel's either-or: the race's winner publishes the allocation and
     // its loser frees it, and the join reads (Escaped, Freed) as MaybeFreed.

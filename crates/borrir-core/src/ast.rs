@@ -1,6 +1,6 @@
 //! Source spans and AST types for parsed textual LLVM IR modules.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// A 1-based line and column span within an LLVM IR source file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -392,10 +392,24 @@ impl PointerLayout {
     }
 }
 
+/// A `!DILocation` metadata entry: the frame a `!dbg` reference names, and
+/// where it was inlined at. Only what the statement-key resolution reads is
+/// kept; see `resolve_stmt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiLoc {
+    pub line: u32,
+    pub column: Option<u32>,
+    pub scope: u32,
+    pub inlined_at: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Module {
     pub pointers: PointerLayout,
     pub globals: Vec<Global>,
     pub decls: Vec<FunctionDecl>,
     pub functions: Vec<Function>,
+    /// `!N = !DILocation(...)` entries, keyed by id. Empty for IR without a
+    /// metadata table, in which case `!dbg` ids decide sameness directly.
+    pub di_locs: HashMap<u32, DiLoc>,
 }

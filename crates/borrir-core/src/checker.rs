@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::ast::{
-    BasicBlock, CallArg, Function, FunctionDecl, InstKind, Instruction, IntComparison, Module,
-    PointerLayout, PtrAttrs, Span,
+    BasicBlock, CallArg, DiLoc, Function, FunctionDecl, InstKind, Instruction, IntComparison,
+    Module, PointerLayout, PtrAttrs, Span,
 };
 use crate::diag::{
     BlockNode, CfgEdge, CheckResult, Diagnostic, FunctionGraph, OwnershipEvent, RootSummary,
@@ -574,7 +574,7 @@ pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> 
             .map(|b| b.instructions.len())
             .sum::<usize>();
         let func = &mark_int_round_trips(func, &module.pointers);
-        let (f_diags, f_graph) = Analysis::run(func, &callees, &globals, opts);
+        let (f_diags, f_graph) = Analysis::run(func, &callees, &globals, opts, &module.di_locs);
         diagnostics.extend(f_diags);
         graphs.push(f_graph);
     }
@@ -816,6 +816,12 @@ struct Analysis<'a> {
     /// escape sites (see `discharged_on_every_path`). Filled during `check`,
     /// so a `RefCell`.
     free_sites: std::cell::RefCell<HashMap<String, BTreeSet<usize>>>,
+    /// Each heap root's defining block (see `check_return`'s stale-parent guard).
+    root_def_block: HashMap<String, usize>,
+    /// Blocks on a CFG cycle: an instruction in one re-executes, so its
+    /// register's state is per iteration (see `check_return`'s stale-parent
+    /// guard).
+    reexec_blocks: HashSet<usize>,
 }
 
 impl<'a> Analysis<'a> {
@@ -830,12 +836,13 @@ impl<'a> Analysis<'a> {
         callees: &'a HashMap<String, CalleeSummary>,
         globals: &HashMap<String, bool>,
         opts: &CheckOptions,
+        di_locs: &HashMap<u32, DiLoc>,
     ) -> (Vec<Diagnostic>, FunctionGraph) {
         if func.fn_attrs.unsafe_ok {
             return (Vec::new(), unchecked_graph(func));
         }
         let mut report = Report::default();
-        let analysis = Self::build(func, callees, globals, opts, &mut report);
+        let analysis = Self::build(func, callees, globals, opts, &mut report, di_locs);
         analysis.check(opts, &mut report);
         analysis.into_graph(report)
     }
@@ -848,6 +855,7 @@ impl<'a> Analysis<'a> {
         globals: &HashMap<String, bool>,
         opts: &CheckOptions,
         report: &mut Report,
+        di_locs: &HashMap<u32, DiLoc>,
     ) -> Self {
         // 1. Build CFG index & edges. A branch whose condition folds to a
         // known constant (a `"borrir.true"` guard whose false arm is a report
@@ -1688,6 +1696,7 @@ impl<'a> Analysis<'a> {
                             &copies,
                             &frees_root_in,
                             &doms,
+                            di_locs,
                         ) {
                             null_tests.insert(res.clone(), (tested_roots, *eq));
                         }
@@ -1705,6 +1714,7 @@ impl<'a> Analysis<'a> {
                                 &copies,
                                 &frees_root_in,
                                 &doms,
+                                di_locs,
                             ) {
                                 null_tests.insert(res.clone(), (tested_roots, err_when_true));
                             }
@@ -1799,6 +1809,26 @@ impl<'a> Analysis<'a> {
         let mut in_states: Vec<Option<BTreeMap<String, OwnState>>> = vec![None; nblocks];
         let mut out_states: Vec<Option<BTreeMap<String, OwnState>>> = vec![None; nblocks];
 
+        // Each heap root's defining block, and the blocks on a CFG cycle: the
+        // stale-parent guard in `check_return` reads them.
+        let root_def_block: HashMap<String, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(bi, b)| b.instructions.iter().map(move |i| (bi, i)))
+            .filter_map(|(bi, i)| {
+                let r = i.result.as_deref()?;
+                is_heap_root(&roots, r).then_some((r.to_string(), bi))
+            })
+            .collect();
+        let reexec_blocks: HashSet<usize> = (0..nblocks)
+            .filter(|&bi| {
+                succs[bi]
+                    .iter()
+                    .any(|&si| blocks_reachable_from(si, &succs).contains(&bi))
+            })
+            .collect();
+
         if nblocks > 0 {
             in_states[0] = Some(init_state.clone());
             let mut worklist: VecDeque<usize> = VecDeque::new();
@@ -1888,6 +1918,8 @@ impl<'a> Analysis<'a> {
             init_state,
             in_states,
             out_states,
+            root_def_block,
+            reexec_blocks,
             edges,
             escape_sites: std::cell::RefCell::new(HashMap::new()),
             free_sites: std::cell::RefCell::new(HashMap::new()),
@@ -2348,6 +2380,28 @@ impl<'a> Analysis<'a> {
             // root leaks only once none of them holds it any more.
             if let OwnState::Contained { parents } = st {
                 if held.contains(rname.as_str()) {
+                    continue;
+                }
+                // `held_roots` counts a NULL parent as never having been there,
+                // which reaches across loop iterations when the parent's
+                // defining block re-executes: the parent's register is NULL
+                // this iteration, but the child was stored into the parent's
+                // object from an earlier one, which this path handed off or
+                // freed (`unix_domain_find`'s kstrdup in the auth-domain
+                // loop, where the kmalloc arms' failed-allocation arm is the
+                // only view that still carries the child). The join of both
+                // iterations cannot say the child lost its holder, so the
+                // claim waits for a parent this path really has no holder
+                // for.
+                if parents
+                    .iter()
+                    .all(|p| matches!(chk.state.get(p), Some(OwnState::Null)))
+                    && parents.iter().any(|p| {
+                        self.root_def_block
+                            .get(p)
+                            .is_some_and(|bi| self.reexec_blocks.contains(bi))
+                    })
+                {
                     continue;
                 }
                 secondary.extend(lost_parent_labels(rname, parents, &self.roots, chk.state));
@@ -3444,6 +3498,45 @@ fn defining_dbg_loc(func: &Function, reg: &str) -> Option<u32> {
         .flat_map(|b| &b.instructions)
         .find(|i| i.result.as_deref() == Some(reg))
         .and_then(|i| i.dbg_loc)
+}
+
+/// The statement a `!dbg` location belongs to: the outermost inline frame's
+/// own `(line, column, scope)`. `None` when the chain does not resolve (no
+/// metadata table, or a missing entry), in which case the raw id decides.
+fn resolve_stmt(di_locs: &HashMap<u32, DiLoc>, id: u32) -> Option<(u32, Option<u32>, u32)> {
+    let mut cur = id;
+    for _ in 0..8 {
+        match di_locs.get(&cur) {
+            Some(DiLoc {
+                line,
+                column,
+                scope,
+                inlined_at: Some(next),
+            }) => cur = *next,
+            Some(DiLoc {
+                line,
+                column,
+                scope,
+                inlined_at: None,
+            }) => return Some((*line, *column, *scope)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether two heap roots were allocated by one source statement: their
+/// `!dbg` locations resolve to the same statement, or — without a metadata
+/// table — are the same location id (one id per distinct location, so this is
+/// the pre-resolution rule). See the `same_stmt` guard in `null_tested_roots`.
+fn same_statement(func: &Function, di_locs: &HashMap<u32, DiLoc>, a: &str, b: &str) -> bool {
+    let (Some(da), Some(db)) = (defining_dbg_loc(func, a), defining_dbg_loc(func, b)) else {
+        return false;
+    };
+    match (resolve_stmt(di_locs, da), resolve_stmt(di_locs, db)) {
+        (Some(ka), Some(kb)) => ka == kb,
+        _ => da == db,
+    }
 }
 
 /// The roots that an owned heap object still holds at a `ret` that returns `returned_roots`.
@@ -5174,6 +5267,7 @@ fn null_tested_roots(
     copies: &HashMap<&str, &str>,
     frees_root_in: &HashMap<String, HashSet<usize>>,
     doms: &[HashSet<usize>],
+    di_locs: &HashMap<u32, DiLoc>,
 ) -> Option<Vec<String>> {
     if is_heap_root(roots, ptr) {
         return Some(vec![ptr.to_string()]);
@@ -5247,14 +5341,19 @@ fn null_tested_roots(
         // therefore not "another value" for the reachability guard — the loop backedge
         // makes its block CFG-reachable from this root's allocation, but on every path
         // that runs one arm the phi under test was already non-NULL, so the other arm
-        // never re-runs (`__netif_set_xps_queue`'s map loop). Two hand-written
-        // allocations that share a line would be over-refined by this; the corpora
-        // compile with one statement per line.
+        // never re-runs (`__netif_set_xps_queue`'s map loop). A statement that inlines
+        // (`kzalloc_node` → `_kmalloc_node_noprof` → the three size arms) expands into
+        // leaves whose locations differ per inline line, so sameness is decided by the
+        // statement the inline chain ends at — LLVM emits the outermost location twice
+        // (a `distinct` copy per profiling arm, same content), so the content decides,
+        // not the id; without a metadata table the ids, one per distinct location,
+        // decide as before. Two hand-written allocations that share a location would be
+        // over-refined by this; the corpora compile with one statement per line.
         let same_stmt: HashSet<&str> = match defining_dbg_loc(func, root) {
-            Some(d) => leaves
+            Some(_) => leaves
                 .iter()
                 .filter_map(|(v, _)| {
-                    (v != root && is_heap_root(roots, v) && defining_dbg_loc(func, v) == Some(d))
+                    (v != root && is_heap_root(roots, v) && same_statement(func, di_locs, root, v))
                         .then_some(*v)
                 })
                 .collect(),
