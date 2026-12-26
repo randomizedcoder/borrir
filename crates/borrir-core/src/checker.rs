@@ -1138,7 +1138,7 @@ impl<'a> Analysis<'a> {
                 {
                     continue;
                 }
-                for arg in args {
+                for (ai, arg) in args.iter().enumerate() {
                     if !arg.is_ptr {
                         continue;
                     }
@@ -1146,7 +1146,22 @@ impl<'a> Analysis<'a> {
                     // overlapping sub-object of the same struct, or over the
                     // whole struct: the callee may write the field. A dynamic
                     // `getelementptr` into the struct is every field, the
-                    // same as the whole struct itself.
+                    // same as the whole struct itself — unless the callee
+                    // receives that argument read-only: a rules fact (the
+                    // declare's `readonly` parameter attribute) about a
+                    // callee whose body this module does not carry — the
+                    // sysctl `proc_do*` handlers take `const struct
+                    // ctl_table *`: they read and write through `tbl.data`'s
+                    // pointee but never store to the field itself. An
+                    // in-module callee is left out on purpose: its writes
+                    // are the checker's own to judge, and LLVM's inferred
+                    // `readnone` on internal helpers (list.h's
+                    // `list_is_head`) is not the tree's ownership contract.
+                    if callees.get(callee.as_str()).is_some_and(|s| {
+                        !s.has_body && s.param_attrs.get(ai).is_some_and(|a| a.readonly)
+                    }) {
+                        continue;
+                    }
                     let arg_key = field_key(arg.value.as_str());
                     let arg_alloca = arg_key.as_deref().and_then(field_alloca_of).or_else(|| {
                         resolve_alloca(arg.value.as_str(), &derived_from, &struct_allocas)
@@ -1242,8 +1257,20 @@ impl<'a> Analysis<'a> {
                             .iter()
                             .any(|p| callee.starts_with(p)) =>
                     {
-                        for arg in args {
+                        for (ai, arg) in args.iter().enumerate() {
                             if !arg.is_ptr {
+                                continue;
+                            }
+                            // The callee receives this argument read-only —
+                            // a rules fact on its declaration (the declare's
+                            // `readonly` parameter attribute): it cannot have
+                            // written the slot through it, so the call does not
+                            // block a load after it. In-module callees are
+                            // left out: their writes are the checker's own
+                            // to judge.
+                            if callees.get(callee.as_str()).is_some_and(|s| {
+                                !s.has_body && s.param_attrs.get(ai).is_some_and(|a| a.readonly)
+                            }) {
                                 continue;
                             }
                             if clean_slots.contains(arg.value.as_str()) {
