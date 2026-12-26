@@ -3,9 +3,11 @@
 ; (`m->data = (unsigned long) tm`), so the store's value is a `ptrtoint`
 ; result, not a pointer. `ptrtoint` keeps the pointer's provenance — the
 ; integer image still names its allocation — so the store into memory that
-; outlives the frame is a hand-off exactly like a pointer store. Arithmetic
-; on the image (tag bits ORed in) is not derived: provenance dies there and
-; the row stays.
+; outlives the frame is a hand-off exactly like a pointer store, and so does
+; the tag `or` on the image (`or i64 %i, 1`): one side carries provenance,
+; the other is an integer with none, so the result is the same pointer with
+; tag bits set. ORing two images together mixes pointers: provenance dies
+; there and the row stays.
 
 declare noalias ptr @kzalloc(i64)
 
@@ -39,14 +41,29 @@ entry:
   ret i32 0
 }
 
-; Tag bits ORed into the image: the reader masks them off, but the checker
-; cannot see through the arithmetic, so the hand-off is not recognized and
-; the row stays.
-define i32 @tagged_masked(ptr %m) {
+; Tag bits ORed into the image: the result is the same pointer with tag
+; bits set, and the tag fits bits the allocation's own alignment keeps zero
+; (the kernel's `tag_ptr |= (ilog2(mask) + 1)`, `first | 1` markers), so the
+; publish is a hand-off exactly like the bare image's.
+define i32 @tagged_or(ptr %m) {
 entry:
   %tm = call noalias ptr @kzalloc(i64 32)
   %i = ptrtoint ptr %tm to i64
   %j = or i64 %i, 1
+  %data = getelementptr i8, ptr %m, i64 8
+  store i64 %j, ptr %data
+  ret i32 0
+}
+
+; Control: ORing two images together mixes pointers, so provenance dies and
+; the row stays.
+define i32 @tagged_or_two_images(ptr %m) {
+entry:
+  %t1 = call noalias ptr @kzalloc(i64 32)
+  %t2 = call noalias ptr @kzalloc(i64 32)
+  %i1 = ptrtoint ptr %t1 to i64
+  %i2 = ptrtoint ptr %t2 to i64
+  %j = or i64 %i1, %i2
   %data = getelementptr i8, ptr %m, i64 8
   store i64 %j, ptr %data
   ret i32 0

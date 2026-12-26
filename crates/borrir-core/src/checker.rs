@@ -1550,9 +1550,27 @@ impl<'a> Analysis<'a> {
                         // the kernel's tagged-pointer publish (`m->data = (unsigned
                         // long) tm`) stores the `ptrtoint` result into an integer
                         // field of a container that outlives the frame, and that store
-                        // is a hand-off. Arithmetic on the image (`or` tag bits in,
-                        // masks) is not derived: provenance dies there.
+                        // is a hand-off. Arithmetic on the image is not derived
+                        // except the tag `or` (`tag_ptr |= (ilog2(mask) + 1)`, the
+                        // RPS flow-table tag): one side carries provenance and the
+                        // other is an integer with none, so the result is the same
+                        // pointer with tag bits set. The tag fits bits the
+                        // allocation's own alignment keeps zero (the RPS publish
+                        // tests that first and bails on a non-page-aligned
+                        // allocation), so a reader masks the tag back off; an `or`
+                        // into bits above that would hand off a value no reader can
+                        // un-tag, and or-ing two images together mixes pointers.
                         InstKind::PtrToInt { src, .. } => prov.get(src).cloned(),
+                        InstKind::Other { opcode, operands }
+                            if opcode == "or"
+                                && operands.len() == 2
+                                && prov.contains_key(operands[0].as_str())
+                                    != prov.contains_key(operands[1].as_str()) =>
+                        {
+                            prov.get(operands[0].as_str())
+                                .or_else(|| prov.get(operands[1].as_str()))
+                                .cloned()
+                        }
                         InstKind::GetElementPtr { base, indices, .. } => prov.get(base).map(|p| {
                             let mut np = p.clone();
                             if inst.meta.shared || inst.meta.readonly {
@@ -1580,7 +1598,13 @@ impl<'a> Analysis<'a> {
                             (None, Some(b)) => Some(b.clone()),
                             (None, None) => None,
                         },
-                        InstKind::Phi { is_ptr, incoming } if *is_ptr => {
+                        // An integer `phi` carries the image the same way a
+                        // pointer `phi` carries the pointer (`tag_ptr = sock_table
+                        // | log`, then the merge with the old tag and with 0 on
+                        // the empty-table arm): an incoming value without
+                        // provenance — the old tag read back, or 0 — contributes
+                        // nothing, exactly like a pointer `phi`'s `null` arm.
+                        InstKind::Phi { incoming, .. } => {
                             let mut acc: Option<Provenance> = None;
                             for (val, _) in incoming {
                                 if let Some(p) = prov.get(val) {
@@ -2856,6 +2880,17 @@ impl Transfer<'_> {
                 let site = CallSite::new(callee, self.callees, *is_asm, attrs, self.opts);
                 for (idx, arg) in args.iter().enumerate() {
                     if !arg.is_ptr {
+                        // The argument can be the (tagged) integer image of a
+                        // pointer — `xchg(&queue->rps_flow_table, tag_ptr)`,
+                        // where the kernel lowers `xchg()` to inline assembly
+                        // and the tag is `ptrtoint` plus the tag `or`. A callee
+                        // that may keep the image keeps the allocation, so the
+                        // image hands off like a pointer argument does. Only the
+                        // capture branch reads it: a frees or moves rule still
+                        // names a pointer, and the image is not one.
+                        if self.opts.escape_on_call && site.may_capture(idx, arg) {
+                            self.escape(&arg.value, false, pos, state);
+                        }
                         continue;
                     }
                     let update = match site.effect(idx, arg) {
