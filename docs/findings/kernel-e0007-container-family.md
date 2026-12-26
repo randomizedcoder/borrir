@@ -21,7 +21,7 @@ maybe-freed — the `rps.ll` there is the minimal pin.
 | 2   | either-or / correlated phi pair: `join(Escaped, Freed) → MaybeFreed` reported as leak at ret (and the publish-edge-vs-skip-edge form: `join(Escaped, Live) → Live` keeps a maybe-publish's skip edge live)                                                                                                                                                                                                                                                     | dev.c `bpf_xdp_link_attach` 2; dev.c `netdev_core_stats_alloc` 2 (**reclassified from 4** after #11); net-sysfs rps 2                                 | `%.060 = phi [%35,%48],[%57,%55]`, `bpf_link_prime` succeeds on one arm, kfree on prime-fail; core_stats' skip edge is the `p == NULL` arm of `if (p && cmpxchg(...)) free_percpu(p)`                      | the deferred either-or K-item (witnesses: rxq swap, lockd, bpf_xdp prime-fail, core_stats) — **not** K5                                                                                                                                                                                 |
 | 3   | loop-carried maybe-alloc: the two inline arms of one `kzalloc` are CFG-reachable from each other through the loop backedge, so `other_value_after_alloc` refuses the null test and the unrefined Live edge wins the join                                                                                                                                                                                                                                       | dev.c `__netif_set_xps_queue` 2                                                                                                                       | `%.0224` loop-carried phi, null test `%198` at block 197 refused; out 400 escaped → join 401 live → ret 538 via pred 474                                                                                   | same-statement arms count as one allocation for the reachability guard                                                                                                                                                                                                                  |
 | 4   | ~~atomics publish: `cmpxchg`/`xchg` stores are not modeled as hand-offs~~ **Resolved in #11 — it was a parser bug**: the kernel's `xchg()`/`cmpxchg()` lower to inline asm whose operand lists carry `elementtype(…)`, and `parse_asm_call` cut the list at the last `elementtype(` instead of the opener, so no operand reached the checker and `--escape-on-call` never saw the publish                                                                      | **measured clear in #11: tcp_fastopen 6 + cipso_ipv4 2 + NFS sysfs 1** (dev.c's 2 reclassified to mechanism 2; net-sysfs tagged share is mechanism 6) | `tcp_fastopen_reset_cipher` `%342`, `cipso_v4_req_setattr`'s xchg, `nfs_netns_identifier_store`'s xchg                                                                                                     | the opener is the first `(` after the template and constraint strings close — no new modeling; `memory_access_values` still does not seed an asm operand (an inttoptr used only as an asm `*m` operand would demote to a note — no such row in today's corpora, W0001 counts unchanged) |
-| 5   | `CONFIG_DEBUG_LIST` valid-guard edge: the publish is guarded by `__list_add_valid_or_report`'s opaque `i1` return, and the skip edge keeps the roots Live; join `(Live, Escaped) → Live`                                                                                                                                                                                                                                                                       | cls_api `tcf_chain0_head_change_cb_add` 6                                                                                                             | block `%300`: `%305 = call i1 @__list_add_valid_or_report`, `%312 = and(true, %305)`, br → `%314` (the four list_add stores) / `%313` (skip); VIEW-TRACE blk=363: pred=286 all `null`, pred=362 all `live` | a rules fact that the valid-or-report callee returns true, or treat the `and(true, …)` guard as always-taken                                                                                                                                                                            |
+| 5   | ~~`CONFIG_DEBUG_LIST` valid-guard edge~~ **Corrected — the guard is real but not the cause; resolved in #14 as the crossed publish**: the two `if (chain0)` arms of `cls_api.c:928-971` publish around the join between them, so the first arm's hand-off is washed by `join(Escaped, Live) → Live` at the second test and the second arm's hand-off covers only its own arm — every concrete path publishes                                                                                                                                                                                                                                                                       | cls_api `tcf_chain0_head_change_cb_add` 6                                                                                                             | block `%300`: `%305 = call i1 @__list_add_valid_or_report`, `%312 = and(true, %305)`, br → `%314` (the four list_add stores) / `%313` (skip); VIEW-TRACE blk=363: pred=286 all `null`, pred=362 all `live` | ~~a rules fact that the valid-or-report callee returns true, or treat the `and(true, …)` guard as always-taken~~ **superseded**: the fact shipped anyway (`returns: "true"` — `rules/kernel.json`, the fold drops the report edge) but clears nothing by itself; the fix is the per-return-edge site-cover walk that refuses paths deciding one pointer's NULL-ness both ways                                                                                                                                                                            |
 | 6   | integer-typed container field: the published pointer rides an integer field (tagged pointer), so provenance dies                                                                                                                                                                                                                                                                                                                                               | em_text 6                                                                                                                                             | em_textdata maps                                                                                                                                                                                           | K6-adjacent; provenance half first                                                                                                                                                                                                                                                      |
 | 7   | contained child vs freed parent: the error path frees the parent object while the child root is Contained in it; Contained reports at ret                                                                                                                                                                                                                                                                                                                      | devmem 6, act_api 6, dev.c `alloc_netdev_mqs` 2                                                                                                       | the child rides in the container; the free-of-parent frees both in reality                                                                                                                                 | the frees-through composition: a parent free releases its Contained children                                                                                                                                                                                                            |
 | 8   | sysctl `struct ctl_table` stack struct: `tbl.data = kmalloc(); …; proc_dostring(&tbl, …); kfree(tbl.data)`                                                                                                                                                                                                                                                                                                                                                     | **measured clear in #10: 18 + 12 + NFS 12** (was estimated 24 + 12 + 7)                                                                               | see below                                                                                                                                                                                                  | the stack-struct-field slot extension + the position-aware guard (the `proc_do*` rules fact was **not** needed — errata)                                                                                                                                                                |
@@ -324,9 +324,59 @@ iproute2 54 → 54 — **zero new rows on all four**.
 - igmp's share of mechanism 1 is unverified (the drain is
   `kfree_rcu`, which may make it a deferred-free shape instead of
   post-free publish).
-- Mechanism 5's fix direction (a returns-true rules fact) is the least
+- ~~Mechanism 5's fix direction (a returns-true rules fact) is the least
   certain: `__list_add_valid_or_report` is `CONFIG_DEBUG_LIST`-gated
-  and its false arm is a real (reporting) path upstream.
+  and its false arm is a real (reporting) path upstream.~~ Confirmed and
+  corrected: the fact folds but the rows were the crossed publish, not the
+  guard (part 5).
 - The register numbers and line anchors are clang 22 / the netlink
   compile DB (`040ianpvhckb9cw77yg3wdqnh227fpi9-…`); other DBs
   renumber everything.
+
+## Measured clear, part 5 (2026-12-24, after `kernel-crossed-publish` #14)
+
+Mechanism 5's diagnosis corrected and resolved. The `returns: "true"`
+rules fact is real and folds (`__list_add_valid_or_report`'s false arm
+never joins), but it clears nothing on its own — the witness's 6 rows
+survived without the guard. The actual mechanism, isolated with the
+shape bank (`/tmp/m5-shape{3,4,9,10}*.ll`, each row-identical to the
+witness when it reproduces): the **crossed publish** — `cls_api.c:928-971`
+publishes `item->list` under the `!chain0` arm and under the second
+`if (chain0)` arm, with the arms rejoining *between* the publishes. The
+first hand-off and the second arm's not-yet merge (`join(Escaped, Live)
+→ Live`), the first hand-off is washed out of the merged state, and the
+second covers only its own arm; the return join reads (Live, Escaped)
+→ Live → 6 rows. Every concrete path publishes exactly once.
+
+The fix (an E0007 refinement, not a lattice change): per *return edge*,
+ask whether every path from the allocation passes a block where `escape`
+actually fired, where the walk (a) ends at the Live view's incoming edge,
+so a return's ENOMEM edge cannot supply the leak path, and (b) refuses
+CFG paths that decide one pointer's NULL-ness both ways — the spurious
+`chain0 != NULL` then `chain0 == NULL` path — since both tests read the
+same SSA register `%297`. Sites are the checker's own `escape` decisions
+(the quiet-gate refusals are not sites, so #12's pinned rows stay); the
+walk is budgeted and past the budget keeps the row.
+
+Measured (against #13's `/tmp/{nl3,nlb,nfs3,ipr3}-k7-mech7b`, all four
+scans, new binary + the 13-row rules): netlink canonical **85 → 79**,
+net broad **109 → 103**, NFS **137 → 136**, iproute2 **54 → 54** — the
+netlink and net deltas are exactly the witness's 6 rows
+(`%29, %136, %138, %167, %274, %276`); the NFS delta is
+`bl_open_path` (`fs/nfs/blocklayout/dev.c:387`), a true positive of the
+refinement: `devname` is handed to `bdev_file_open_by_path` on both
+`tsk_is_kthread` arms and `__free(kfree)` frees it at scope exit anyway.
+Zero new rows on all four.
+
+## "What I may have wrong"
+
+(as of part 5; parts 1-4's caveats stand) — the walk's escape sites are
+block-granular records of the checker's merged-state decisions, so a
+path through a recorded block whose own state there was Null is counted
+as covered; such a path claims no leak either way, but the granularity
+is coarser than the state logic. Correlation covers exact-register
+`PtrNullCmp` re-tests only — copy-chained or `icmp eq`-style re-tests
+do not fold, so a crossed publish behind those keeps firing. The
+`returns: "true"` fact itself has no measured corpus rows yet: it is
+pinned by fixtures (`true-guard.ll`) and the folded-IR probe; if later
+triage finds it inert, dropping the rules row is a rules-file change.
