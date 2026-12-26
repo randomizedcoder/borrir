@@ -35,6 +35,34 @@ fn merged_null() {
 }
 
 #[test]
+fn crossed_publish() {
+    let ir = include_str!("ir/crossed-publish.ll");
+    let result = check_fixture(
+        ir,
+        &[
+            ("@crossed_leak", "E0007"),
+            ("@crossed_uncorrelated", "E0007"),
+        ],
+    );
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("owned allocation `%item` leaks at function return")
+    );
+}
+
+#[test]
+fn true_guard() {
+    let ir = include_str!("ir/true-guard.ll");
+    let result = check_fixture(ir, &[("@opaque_guard", "E0007")]);
+    assert!(
+        result.diagnostics[0]
+            .message
+            .contains("owned allocation `%item` leaks at function return")
+    );
+}
+
+#[test]
 fn slot_call_order() {
     // The call that takes the slot's address can have written the slot when
     // it returns, so a load after it names no root; a call after the load

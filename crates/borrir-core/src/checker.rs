@@ -248,6 +248,10 @@ struct Loan {
 #[derive(Debug, Clone, Default)]
 struct CalleeSummary {
     ret_is_alloc: bool,
+    /// The declaration carries `"borrir.true"`: the callee's `i1` return is
+    /// a known constant true, so a branch on its result folds to one edge.
+    /// A rules fact for guards whose false arm is a report path.
+    returns_true: bool,
     frees_param: Option<usize>,
     param_attrs: Vec<PtrAttrs>,
     /// Defined in this module (function-attrs has seen its body).
@@ -644,6 +648,7 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
             alloc_name.to_string(),
             CalleeSummary {
                 ret_is_alloc: true,
+                returns_true: false,
                 frees_param: None,
                 param_attrs: Vec::new(),
                 has_body: false,
@@ -655,6 +660,7 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
             free_name.to_string(),
             CalleeSummary {
                 ret_is_alloc: false,
+                returns_true: false,
                 frees_param: Some(0),
                 param_attrs: vec![PtrAttrs {
                     frees: true,
@@ -673,6 +679,7 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
             realloc_name.to_string(),
             CalleeSummary {
                 ret_is_alloc: true,
+                returns_true: false,
                 frees_param: Some(0),
                 param_attrs: vec![PtrAttrs {
                     frees: true,
@@ -689,6 +696,7 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
         let ret_is_alloc = existing.ret_is_alloc
             || (decl.ret_is_ptr
                 && (decl.ret_attrs.allocs || decl.ret_attrs.owned || decl.ret_attrs.noalias));
+        let returns_true = existing.returns_true || decl.ret_attrs.returns_true;
         let frees_param = existing
             .frees_param
             .or_else(|| decl.params.iter().position(|p| p.attrs.frees));
@@ -697,6 +705,7 @@ fn build_callee_table(module: &Module) -> HashMap<String, CalleeSummary> {
             decl.name.clone(),
             CalleeSummary {
                 ret_is_alloc,
+                returns_true,
                 frees_param,
                 param_attrs,
                 has_body,
@@ -798,6 +807,10 @@ struct Analysis<'a> {
     in_states: Vec<Option<BTreeMap<String, OwnState>>>,
     out_states: Vec<Option<BTreeMap<String, OwnState>>>,
     edges: Vec<CfgEdge>,
+    /// The blocks where `escape` actually handed a root off, keyed by the root
+    /// register: the E0007's crossed-publish refinement reads it (see
+    /// `escaped_on_every_path`). Filled during `check`, so a `RefCell`.
+    escape_sites: std::cell::RefCell<HashMap<String, BTreeSet<usize>>>,
 }
 
 impl<'a> Analysis<'a> {
@@ -831,14 +844,24 @@ impl<'a> Analysis<'a> {
         opts: &CheckOptions,
         report: &mut Report,
     ) -> Self {
-        // 1. Build CFG index & edges.
+        // 1. Build CFG index & edges. A branch whose condition folds to a
+        // known constant (a `"borrir.true"` guard whose false arm is a report
+        // path) contributes only its taken edge, so the skipped edge never
+        // joins the ownership state.
+        let defs: HashMap<&str, &Instruction> = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|i| i.result.as_deref().map(|r| (r, i)))
+            .collect();
+        let truthy = TruthyCtx { defs, callees };
         let block_index: HashMap<String, usize> = func
             .blocks
             .iter()
             .enumerate()
             .map(|(i, b)| (b.label.clone(), i))
             .collect();
-        let edges = collect_cfg_edges(func);
+        let edges = collect_cfg_edges_with(func, Some(&truthy));
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
         for edge in &edges {
@@ -1741,6 +1764,7 @@ impl<'a> Analysis<'a> {
             in_states[0] = Some(init_state.clone());
             let mut worklist: VecDeque<usize> = VecDeque::new();
             worklist.push_back(0);
+            let fixpoint_sites = std::cell::RefCell::new(HashMap::new());
             let transfer = Transfer {
                 prov: &prov,
                 roots: &roots,
@@ -1753,6 +1777,7 @@ impl<'a> Analysis<'a> {
                 realloc_links: &realloc_links,
                 callees,
                 opts,
+                escape_sites: &fixpoint_sites,
             };
 
             let mut iter_guard = 0usize;
@@ -1823,6 +1848,7 @@ impl<'a> Analysis<'a> {
             in_states,
             out_states,
             edges,
+            escape_sites: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -1842,7 +1868,22 @@ impl<'a> Analysis<'a> {
             realloc_links: &self.realloc_links,
             callees: self.callees,
             opts,
+            escape_sites: &self.escape_sites,
         };
+        // The crossed-publish E0007 refinement judges a return only against a
+        // complete set of hand-off sites, so sweep the converged states once,
+        // recording where `escape` fires, before the rule walk below emits
+        // anything. The sweep advances throwaway state copies and reports
+        // nothing; the rule walk re-advances the same states from the same
+        // entry points and so fires the same hand-offs.
+        for (bi, blk) in self.func.blocks.iter().enumerate() {
+            let mut sweep = self.in_states[bi]
+                .clone()
+                .unwrap_or_else(|| self.init_state.clone());
+            for (ii, inst) in blk.instructions.iter().enumerate() {
+                transfer.apply(inst, (bi, ii), &mut sweep);
+            }
+        }
         for (bi, blk) in self.func.blocks.iter().enumerate() {
             let mut state = self.in_states[bi]
                 .clone()
@@ -1875,6 +1916,8 @@ impl<'a> Analysis<'a> {
                     derived_from: &self.derived_from,
                     active_loans: &active_loans,
                     blk_label: &blk.label,
+                    blk: bi,
+                    via: bi,
                 };
 
                 match &inst.kind {
@@ -2166,11 +2209,12 @@ impl<'a> Analysis<'a> {
                         // Check a block that only merges or copies values once per
                         // incoming edge. A root freed on one path may be returned
                         // on another.
-                        for (view_val, view_state) in
+                        for (vpred, view_val, view_state) in
                             self.return_views(bi, ii, val.as_ref(), &state)
                         {
                             let view = Checker {
                                 state: &view_state,
+                                via: vpred,
                                 ..chk
                             };
                             self.check_return(
@@ -2272,6 +2316,19 @@ impl<'a> Analysis<'a> {
                 OwnState::MaybeMoved { .. } | OwnState::MaybeFreed { .. } => st.label(),
                 _ => continue,
             };
+            // The crossed publish: one branch hands the root off, the branches
+            // rejoin, and the other hands it off only after the join — the join
+            // reads (Escaped, Live) and settles on Live, so the first hand-off is
+            // washed out of the merged state and every path's publish arrives
+            // here as one Live. When every path from the allocation to this
+            // return passes a block where `escape` actually handed the root off,
+            // the merge washed the hand-off, not the ownership, and no leak is
+            // claimed. The sites are the hand-offs that fired, so a publish the
+            // checker refused — the quiet gate, a hand-off through a NULL phi —
+            // keeps its row.
+            if matches!(st, OwnState::Live) && self.escaped_on_every_path(rname, chk.blk, chk.via) {
+                continue;
+            }
             report.push(
                 Diagnostic {
                     code: "E0007",
@@ -2293,14 +2350,82 @@ impl<'a> Analysis<'a> {
     /// The (returned value, state) pairs to check the `ret` at instruction `ii` of block `bi`
     /// against: one per incoming edge when only phis and copies precede the `ret`, else the
     /// merged state as is.
+    /// Whether every path from `rname`'s allocation to return block `ret` passes
+    /// a block where `escape` handed it off — the crossed-publish wash (see
+    /// the E0007 site). The allocation block is the root's defining block, and
+    /// the walk counts it as on every path, so an escape in the allocation
+    /// block itself covers every path too.
+    fn escaped_on_every_path(&self, rname: &str, ret: usize, via: usize) -> bool {
+        let sites = self.escape_sites.borrow();
+        let Some(blocks) = sites.get(rname) else {
+            return false;
+        };
+        if blocks.is_empty() {
+            return false;
+        }
+        let def = self.func.blocks.iter().position(|b| {
+            b.instructions
+                .iter()
+                .any(|i| i.result.as_deref() == Some(rname))
+        });
+        let Some(def) = def else {
+            return false;
+        };
+        // A `br` whose condition is a NULL test of a pointer decides that
+        // pointer's NULL-ness, so hops that disagree about one pointer
+        // describe no concrete execution (see `reaches_avoiding_consistent`).
+        let null_test: HashMap<&str, (&str, bool)> = self
+            .func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|i| match (&i.result, &i.kind) {
+                (Some(r), InstKind::PtrNullCmp { ptr, eq }) => {
+                    Some((r.as_str(), (ptr.as_str(), *eq)))
+                }
+                _ => None,
+            })
+            .collect();
+        let idx: HashMap<&str, usize> = self
+            .func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.label.as_str(), i))
+            .collect();
+        // The hops a walk may take: the folded CFG's edges out of each block,
+        // each carrying the NULL test its branch condition is, if any.
+        let mut arms: HashMap<usize, (Option<(&str, bool)>, Vec<(usize, bool)>)> = HashMap::new();
+        for e in &self.edges {
+            let (Some(&from), Some(&to)) = (idx.get(e.from.as_str()), idx.get(e.to.as_str()))
+            else {
+                continue;
+            };
+            let cond = self
+                .func
+                .blocks
+                .get(from)
+                .and_then(|b| b.instructions.last())
+                .and_then(|i| match &i.kind {
+                    InstKind::Br { cond: Some(c), .. } => Some(c.as_str()),
+                    _ => None,
+                })
+                .and_then(|c| null_test.get(c).copied());
+            let side = matches!(e.label.as_deref(), Some("true"));
+            let entry = arms.entry(from).or_insert((cond, Vec::new()));
+            entry.1.push((to, side));
+        }
+        !reaches_avoiding_consistent(def, via, ret, blocks, &arms)
+    }
+
     fn return_views(
         &self,
         bi: usize,
         ii: usize,
         val: Option<&String>,
         state: &BTreeMap<String, OwnState>,
-    ) -> Vec<(Option<String>, BTreeMap<String, OwnState>)> {
-        let merged = || vec![(val.cloned(), state.clone())];
+    ) -> Vec<(usize, Option<String>, BTreeMap<String, OwnState>)> {
+        let merged = || vec![(bi, val.cloned(), state.clone())];
         let blk = &self.func.blocks[bi];
         let transparent = blk.instructions[..ii].iter().all(|i| {
             matches!(i.kind, InstKind::Phi { .. } | InstKind::PtrToInt { .. })
@@ -2340,7 +2465,7 @@ impl<'a> Analysis<'a> {
                     })
                     .unwrap_or_else(|| v.clone())
             });
-            views.push((v, edge));
+            views.push((pi, v, edge));
         }
         if views.is_empty() { merged() } else { views }
     }
@@ -2438,6 +2563,11 @@ struct Transfer<'a> {
     realloc_links: &'a HashMap<String, String>,
     callees: &'a HashMap<String, CalleeSummary>,
     opts: &'a CheckOptions,
+    /// Where `escape` handed roots off, keyed by root. The fixpoint gets a
+    /// throwaway cell (its states are intermediate); `check` sweeps the
+    /// converged states into the analysis's own cell before any return is
+    /// judged, so the crossed-publish E0007 refinement sees every site.
+    escape_sites: &'a std::cell::RefCell<HashMap<String, BTreeSet<usize>>>,
 }
 
 // A failed realloc leaves its argument in the state it had before the call.
@@ -2629,6 +2759,14 @@ impl Transfer<'_> {
             if requires_drop(self.roots, r) && owned {
                 state.insert(r.clone(), OwnState::Escaped);
                 work.push(r.clone());
+                // The crossed-publish refinement reads where a hand-off actually
+                // fired (block granularity): an E0007 whose every path from the
+                // allocation passes one of these blocks is a merge artifact.
+                self.escape_sites
+                    .borrow_mut()
+                    .entry(r.clone())
+                    .or_default()
+                    .insert(pos.0);
             }
         }
         if !contents {
@@ -2740,6 +2878,12 @@ struct Checker<'a> {
     derived_from: &'a HashMap<&'a str, &'a str>,
     active_loans: &'a [Loan],
     blk_label: &'a str,
+    /// Index of the block `blk_label` names.
+    blk: usize,
+    /// The block whose edge into `blk` this view came through (`blk` itself
+    /// when the view is the merged state): the crossed-publish refinement
+    /// walks paths to this edge, not just to the return block.
+    via: usize,
 }
 
 impl Checker<'_> {
@@ -4501,6 +4645,79 @@ fn blocks_reachable_avoiding(start: usize, avoid: usize, succs: &[Vec<usize>]) -
 /// one of them runs whatever that block computes, so only the blocks on the far side of
 /// all of them are what this returns. `start` itself is on every such path, so when it
 /// is one of `avoid` nothing is reachable that way.
+/// Whether `to` is reachable from `from` without entering any block of `avoid`,
+/// taking only hops a concrete execution could: a hop out of a `br` whose
+/// condition is a NULL test decides the tested pointer's NULL-ness, and a
+/// walk that decides a pointer's NULL-ness once may not decide the other way
+/// later. The correlated re-test — one branch hands a root off, the re-test
+/// hands it off on the other arm — leaves no walkable leak path even when the
+/// plain CFG has one. The walk is budgeted; past the budget it reports
+/// reachable, so a row fires rather than being suppressed on a guess.
+fn reaches_avoiding_consistent(
+    from: usize,
+    via: usize,
+    to: usize,
+    avoid: &BTreeSet<usize>,
+    arms: &HashMap<usize, (Option<(&str, bool)>, Vec<(usize, bool)>)>,
+) -> bool {
+    if avoid.contains(&from) {
+        return false;
+    }
+    let mut visited: HashSet<(usize, BTreeMap<&str, bool>)> = HashSet::new();
+    let mut work = vec![(from, BTreeMap::<&str, bool>::new())];
+    let mut budget = 8192usize;
+    while let Some((bi, decisions)) = work.pop() {
+        // A merged view claims on every edge, so any arrival at `to` is its
+        // path; an edge view claims only through `via`'s hop into `to`.
+        if bi == to && via == to {
+            return true;
+        }
+        if budget == 0 {
+            return true;
+        }
+        budget -= 1;
+        if !visited.insert((bi, decisions.clone())) {
+            continue;
+        }
+        let Some((cond, targets)) = arms.get(&bi) else {
+            continue;
+        };
+        for &(t, side) in targets {
+            if avoid.contains(&t) {
+                continue;
+            }
+            let mut next = decisions.clone();
+            // The claim this view makes is about the `via -> to` hop, so the
+            // hop itself must be walkable — its condition included.
+            if bi == via && t == to {
+                if let Some(&(ptr, eq)) = cond.as_ref() {
+                    let is_null = if side { eq } else { !eq };
+                    if let Some(&decided) = decisions.get(ptr)
+                        && decided != is_null
+                    {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if let Some(&(ptr, eq)) = cond.as_ref() {
+                // The true arm of `eq` (or the false arm of `ne`) is the
+                // pointer being NULL; the other arm is it being non-NULL.
+                let is_null = if side { eq } else { !eq };
+                match next.get(ptr) {
+                    Some(&decided) if decided != is_null => continue,
+                    None => {
+                        next.insert(ptr, is_null);
+                    }
+                    _ => {}
+                }
+            }
+            work.push((t, next));
+        }
+    }
+    false
+}
+
 fn blocks_reachable_avoiding_set(
     start: usize,
     avoid: &HashSet<usize>,
@@ -5195,7 +5412,81 @@ fn consume(root: &str, update: &OwnState, state: &mut BTreeMap<String, OwnState>
     }
 }
 
+/// The constant context a branch condition can be folded in: every SSA
+/// definition of the function, plus the callee table for `"borrir.true"`
+/// declarations. Evaluation is restricted to values a rule says are 0 or 1,
+/// so a fold can only reproduce a constant the IR already carried — an
+/// unknown operand anywhere stops it.
+struct TruthyCtx<'a> {
+    defs: HashMap<&'a str, &'a Instruction>,
+    callees: &'a HashMap<String, CalleeSummary>,
+}
+
+impl TruthyCtx<'_> {
+    /// A branch condition's known truth value, if every step of its chain is
+    /// a rule-supplied constant or a 0/1-preserving operation over one
+    /// (`zext`, `trunc`, `and`, `icmp ne 0`, …).
+    fn eval_cond(&self, cond: &str) -> Option<bool> {
+        Some(self.eval01(cond)? != 0)
+    }
+
+    fn eval01(&self, val: &str) -> Option<i64> {
+        match val {
+            "true" => return Some(1),
+            "false" => return Some(0),
+            "1" => return Some(1),
+            "0" => return Some(0),
+            _ if !val.starts_with('%') => return None,
+            _ => {}
+        }
+        let inst = *self.defs.get(val)?;
+        match &inst.kind {
+            InstKind::Call {
+                callee,
+                is_asm: false,
+                ..
+            } => self.callees.get(callee)?.returns_true.then_some(1),
+            // `zext i1 %x to iN` parses as a ZeroTest: the truth value passes
+            // through unchanged; `xor i1 %x, true` is its negation.
+            InstKind::ZeroTest { src, inverted } => {
+                let v = self.eval01(src)?;
+                Some(if *inverted { (v == 0) as i64 } else { v })
+            }
+            InstKind::IntCmp { src, comparison }
+                if comparison.constant == "0"
+                    && matches!(comparison.predicate.as_str(), "eq" | "ne") =>
+            {
+                let v = self.eval01(src)?;
+                let nz = v != 0;
+                Some(
+                    (if comparison.predicate == "ne" {
+                        nz
+                    } else {
+                        !nz
+                    }) as i64,
+                )
+            }
+            InstKind::Other { opcode, operands } => {
+                match (opcode.as_str(), operands.as_slice()) {
+                    ("and", [a, b]) => Some(self.eval01(a)? & self.eval01(b)?),
+                    ("or", [a, b]) => Some(self.eval01(a)? | self.eval01(b)?),
+                    ("xor", [a, b]) => Some(self.eval01(a)? ^ self.eval01(b)?),
+                    // `trunc` keeps the low bit: exact for the 0/1 chain, the
+                    // only values this evaluator ever produces or accepts.
+                    ("trunc", [a]) | ("zext", [a]) | ("sext", [a]) => self.eval01(a),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 fn collect_cfg_edges(func: &Function) -> Vec<CfgEdge> {
+    collect_cfg_edges_with(func, None)
+}
+
+fn collect_cfg_edges_with(func: &Function, fold: Option<&TruthyCtx>) -> Vec<CfgEdge> {
     let idx: HashMap<&str, usize> = func
         .blocks
         .iter()
@@ -5205,7 +5496,26 @@ fn collect_cfg_edges(func: &Function) -> Vec<CfgEdge> {
     let mut edges = Vec::new();
     for (bi, blk) in func.blocks.iter().enumerate() {
         if let Some(last) = blk.instructions.last() {
-            for (target, label) in last.labeled_successors() {
+            // A condition the rules know is constant folds to its one edge:
+            // the false edge of a report-path guard never joins the state.
+            let folded: Option<usize> = fold.and_then(|ctx| {
+                let InstKind::Br {
+                    targets,
+                    cond: Some(c),
+                } = &last.kind
+                else {
+                    return None;
+                };
+                match ctx.eval_cond(c) {
+                    Some(true) => targets.first().map(|_| 0),
+                    Some(false) => targets.get(1).map(|_| 1),
+                    None => None,
+                }
+            });
+            for (pos, (target, label)) in last.labeled_successors().into_iter().enumerate() {
+                if folded.is_some_and(|keep| keep != pos) {
+                    continue;
+                }
                 let is_back_edge = idx.get(target).map(|&ti| ti <= bi).unwrap_or(false);
                 edges.push(CfgEdge {
                     from: blk.label.clone(),

@@ -441,6 +441,7 @@ fn parse_attrs_from_text(text: &str) -> PtrAttrs {
             "\"borrir.own\"" | "!borrir.own" => attrs.owned = true,
             "\"borrir.move\"" | "!borrir.move" => attrs.moves = true,
             "\"borrir.free\"" | "!borrir.free" => attrs.frees = true,
+            "\"borrir.true\"" | "!borrir.true" => attrs.returns_true = true,
             "\"borrir.alloc\"" | "!borrir.alloc" => {
                 attrs.allocs = true;
                 attrs.owned = true;
@@ -525,7 +526,7 @@ fn parse_instruction(
                 span,
             });
         }
-        let operands = extract_all_regs(rhs);
+        let operands = extract_arith_operands(rhs);
         InstKind::Other {
             opcode: opcode.to_string(),
             operands,
@@ -1370,49 +1371,27 @@ fn extract_operand_value(s: &str) -> Option<String> {
     trimmed.split_whitespace().last().map(|t| t.to_string())
 }
 
-fn extract_all_regs(s: &str) -> Vec<String> {
+/// Operands of an unmodelled arithmetic or cast op: the registers `%…` plus
+/// the integer and `true`/`false` literals (`and i32 %a, %b`, `or i1 true, %c`,
+/// `trunc i8 1 to i1`). Literals ride along so a constant chain over such an
+/// op can be folded; they never name a register, so every existing consumer
+/// of `InstKind::Other` (liveness, dereference seeding, atomic-store probes)
+/// skips them exactly as it skips a type token.
+fn extract_arith_operands(rhs: &str) -> Vec<String> {
+    // A cast's `to <ty>` tail is a type, not an operand.
+    let head = rhs.split_once(" to ").map(|(h, _)| h).unwrap_or(rhs);
     let mut out = Vec::new();
-    let mut in_str = false;
-    let mut esc = false;
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let (byte_idx, ch) = chars[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                in_str = false;
+    for part in head.split(',') {
+        // Every part carries `<opcode> <ty…>` before or around its operand;
+        // words that name neither a register nor a literal (the opcode, the
+        // type, `x` in a vector type) are dropped by this same test.
+        for word in part.split_whitespace() {
+            if word.starts_with('%') || word == "true" || word == "false" {
+                out.push(word.to_string());
+            } else if let Ok(n) = word.parse::<i64>() {
+                out.push(n.to_string());
             }
-            i += 1;
-            continue;
         }
-        if ch == '"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        if ch == '%' {
-            let mut end = byte_idx + 1;
-            let mut j = i + 1;
-            while j < chars.len() {
-                let (b, c) = chars[j];
-                if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '$') {
-                    end = b + c.len_utf8();
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            if end > byte_idx + 1 {
-                out.push(s[byte_idx..end].to_string());
-            }
-            i = j;
-            continue;
-        }
-        i += 1;
     }
     out
 }

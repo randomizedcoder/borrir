@@ -273,11 +273,20 @@ for the heap phis a container's children are — the `addrspace(N)` field
 load and its NULL guard parse, the join keeps an entry while its definer
 dominates the load, and a freed parent or an unknown free clobbers the
 fields of a captured object instead of wiping them — 3 witnesses cleared,
-the NFS −61 removed, zero new rows on all four scans), then the
-DEBUG_LIST guard, the loop-backedge null test, tagged fields, the
-`proc_do*` field-stability fact for `proc_tcp_fastopen_key`. The
-either-or correlated-phi family stays a separate deferred item.
-Original text below.
+the NFS −61 removed, zero new rows on all four scans), then ~~the
+DEBUG_LIST guard~~ **done in #14** (`kernel-crossed-publish`: the guard
+fact is real and folds — `returns: "true"` on the declare — but the
+witness rows were not the guard; they were the crossed publish, both
+`if (chain0)` arms handing off around the join that washes the first
+hand-off out of the merged state. The fix asks, per return edge, whether
+every path from the allocation passes a block where `escape` fired,
+refusing CFG paths that decide one pointer's NULL-ness both ways —
+6 rows cleared on nl3 and nlb, 1 on nfs3, zero new on all four), then
+the loop-backedge null test, tagged fields, the `proc_do*`
+field-stability fact for `proc_tcp_fastopen_key`. The either-or
+correlated-phi family stays a separate deferred item — the crossed
+publish's walk is its partial cousin (a two-pointer correlate, not the
+either-or publish). Original text below.
 
 The postfilter's `_e0005` refutes two shapes of "stack pointer escapes via
 store into X": the intrusive-list backlink (`list_add(new, &local_head)`
