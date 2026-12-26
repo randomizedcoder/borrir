@@ -741,3 +741,41 @@ The E0007 remainder after this slice (nl3: 13): the 2-row families
 (`rps_sock_flow_sysctl`, `rtnl_create_link`,
 `ptr_ring_resize_multiple_bh_noprof`). nlb adds `udp_tunnel_nic_alloc`,
 `fib_trie_unmerge`, `fib_create_info` (2 each).
+
+Part 14 — the publish after the borrow (K5 slice 5, #23, 2026-12-27):
+the `u32_change` family (net/sched/cls_u32.c:1239, 2 rows) is measured
+clear. The rows are the percpu `n->pf = __alloc_percpu_gfp(...)`
+registers, only implicitly published: `rcu_assign_pointer(*ins, n)`
+hands the container over, field and all. Two independent links each
+broke the discharge and the rows only cleared together. First, the
+flex-array copy — `unsafe_memcpy(&n->sel, s, sel_size)` lowers to an
+`llvm.memcpy` into one field, and the intrinsic-Write branch of the
+heap-field copy dataflow removed every field's entry of the named
+object (`may_write` is object-granular): the errout path's reload of
+`n->pf` then named nothing, `free_percpu(n->pf)` discharged nothing,
+and `kfree(n)` could not release what the node held. The intrinsic now
+removes only the written field's entry (a constant path is one field
+alone under the alias discipline). Second, the publish after the
+borrow — `tcf_exts_init(&n->exts, ...)` is a capturing call that only
+borrows the object (the container is handed off without its contents,
+because a caller that later frees the object would leak them), so the
+container root is Escaped long before the publish; the publish's
+`escape(..., contents=true)` built its cascade worklist only from
+roots it newly escaped, so the percpu pointer stayed Contained and the
+join read it as live. A hand-off with contents speaks for what the
+object holds now, so the cascade also runs through a root handed off
+before (freed or moved roots take nothing with it). Measured vs #22:
+E0007 13→11 (nl3), 19→17 (nlb), 83→83 (nfs3), 50→50 (ipr3) — exactly
+the two rows, adjudicated at source (the publish carries `n->pf`, the
+errout path frees it, or the NULL arm never allocated), zero new rows.
+Boundary: the contents cascade through an already-escaped root fires
+for every `contents=true` escape; a pointer replaced between two
+hand-offs of the same object is not re-examined. The per-field
+intrinsic removal trusts the constant path; a variable index keeps the
+whole-object removal.
+
+The E0007 remainder after this slice (nl3: 11): the 2-row families
+(`ila_add_mapping`, `pktgen_add_device`, `bpf_convert_filter`,
+`br_vlan_add`) and the 1-row leftovers (`rps_sock_flow_sysctl`,
+`rtnl_create_link`, `ptr_ring_resize_multiple_bh_noprof`). nlb adds
+`udp_tunnel_nic_alloc`, `fib_trie_unmerge`, `fib_create_info` (2 each).
