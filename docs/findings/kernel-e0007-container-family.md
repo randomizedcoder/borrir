@@ -504,3 +504,78 @@ Measured against #16's state: netlink broad **87 → 81** (the 6 rows:
 %30/%137/%139/%171/%278/%280 — one `kmalloc` statement's
 alloc-profiling arms), netlink canonical / NFS / iproute2
 **byte-identical**, zero new rows.
+
+## Measured clear, part 9 (2026-12-26, after `kernel-either-or`)
+
+Mechanism 2 — the family this record kept deferring as its own K-item.
+`join(Escaped, Freed) → MaybeFreed` reported as a leak at return: one
+branch hands the root off, the other frees it, every path discharged
+the root its own way, and the merge cannot say so. The witnesses
+survived #15's re-measure: `bpf_xdp_link_attach` (dev.c:11128 —
+prime-fail `kfree(link)` vs `dev_xdp_attach_link(dev, …, link)`),
+`netdev_core_stats_alloc` (dev.c:12281 — `if (p && cmpxchg(&dev->
+core_stats, NULL, p)) free_percpu(p)`: loser frees, winner's cmpxchg
+asm publishes), `mptcp_mib_alloc` (mib.c:116 — the same cmpxchg on
+`net->mib.mptcp_statistics`), plus `nlm_lookup_file` (lockd) — the
+"lockd" witness of the original inventory.
+
+The refinement (`discharged_on_every_path`, an extension of #14's
+crossed-publish walk): for a MaybeFreed root at return, every path
+from the allocation must pass a block where a hand-off or a frees rule
+fired, or take the side of a branch whose condition a **sound NULL
+test** of the root decided — `p == NULL` proved the allocation never
+happened, so that arm is a discharge too. The NULL arm reads the
+existing `null_tests` map, not provenance: a first cut that killed the
+NULL arm of any prov carrier's test was unsound (a gep or a mixed phi
+— `phi [%p,%use],[null,%reset]` — can be NULL while the root it
+carries is live) and measured the same −26 before the tightening; the
+sound guards (same-statement arms, other-value-after-alloc) decide.
+
+Measured against #17 (`/tmp/*-k7-m7` → `/tmp/*-k7-m8`):
+
+| corpus | E0007 | findings |
+|---|---|---|
+| netlink canonical | 63 → **37** | 3176 → 3150 |
+| netlink broad | 81 → **49** | 4323 → 4291 |
+| NFS | 126 → **107** | 1685 → 1666 |
+| iproute2 | 54 → **50** | 4061 → 4057 |
+
+Every other code byte-identical, zero new rows. All 55 cleared rows
+adjudicated against source (sample at file:line): the named six;
+`br_add_bridge` (br_if.c:802 — `register_netdevice` vs
+`free_netdev`) and `teql_init` (sch_teql.c:608, same); `parse_gate_list`
+(act_gate.c:320 — `kfree(entry)` vs `list_add_tail`); `qfq_change_class`
+(sch_qfq.c:540 — `goto destroy_class: kfree` vs `qfq_add_to_agg`);
+`fl_change` (cls_flower.c:2643 — error `kfree(fnew)` vs rhashtable
+insert); `__netlink_kernel_create` (af_netlink.c:2102 — error `kfree`
+vs `rcu_assign_pointer(nl_table[unit].listeners, listeners)` and the
+else-branch kfree); `netlink_alloc_large_skb` (af_netlink.c:1221 —
+`__build_skb(data)` vs `kvfree(data)`); `pneigh_create`
+(neighbour.c:784 — constructor-fail `kfree` vs `rcu_assign_pointer`
+into `phash_buckets`); `nbp_vlan_add` and `br_vlan_add`'s kzalloc roots
+(br_vlan.c:844 — `__vlan_add` publish vs `kfree(vlan)`); the devinet
+`inetdev_init` (devinet.c:275 — `rcu_assign_pointer(dev->ip_ptr)` vs
+`out_kfree`); `tcp_bpf`'s tmp (tcp_bpf.c:41 — `sk_psock_queue_msg` vs
+`kfree(tmp)`); `__inet_bhash2_update_saddr` (inet_hashtables.c:1023 —
+the tb2 found-or-new race); `sock_map_link_create` (sock_map.c:1948 —
+the prime shape); `nlm_lookup_file` (svcsubs.c:195 — `hlist_add_head`
+vs `out_free: kfree`); `nfs4_callback_offload` (callback_proc.c:734 —
+`list_add_tail` vs `kfree(copy)`); `pnfs_layoutcommit_inode`
+(pnfs.c:3704) and `pnfs_report_layoutstat` (error `kfree(data)` vs the
+`nfs4_proc_*` hand-off); `nfsd_getxattr`/`nfsd_listxattr`
+(vfs.c:2702/2766 — `*bufp = buf` vs `kfree`); `rpc_sysfs_xprt_
+dstaddr_store` (sysfs.c:423 — `saved_addr` + `call_rcu` vs the error
+frees); `svc_rdma_get_rw_ctxt` (svc_rdma_rw.c:68 — cache-or-alloc);
+iproute2's `rtnl_talk` buf (`*answer = buf` vs `free(buf)`), `names.c`
+and `bpf_legacy.c` hash entries, `nstat`'s table entries.
+
+Honest boundary (part 9): the `-O0` field-reload rows stay —
+`br_vlan_add`'s pcpu roots (%82/%103, `if (!vlan->stats)` tests the
+loaded field, not the merge phi) and `svc_rdma_get_rw_ctxt`'s
+%353/%380. No sound NULL arm exists for them, so the walk refuses to
+discharge. The `escape_table` fixture's "freed on one path after a
+hand-off" case now expects only its E0008 (the use at the join was the
+defect; the E0007 on top was this merge artifact).
+
+Inventory rows resolved: mechanism 2 (part 1's row 2) — the named
+witnesses and the publish-edge-vs-skip-edge form both discharge.
