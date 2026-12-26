@@ -2587,6 +2587,60 @@ impl<'a> Analysis<'a> {
         let Some(def) = def else {
             return false;
         };
+        // A branch on a `phi` whose incoming values are constants (`null`, integer
+        // literals) decides which arms reach each edge: the kernel's `goto
+        // errout` merges the error codes into one `phi`, and the err==0 edge is
+        // the success arm's alone (`em_meta_change`). The walk records the
+        // `phi`'s zero-ness as it crosses each edge — every incoming belongs to
+        // one predecessor — so a hop onto an edge its arm cannot take describes
+        // no concrete execution, the int image of the `null` decisions beside
+        // it. An incoming that is a register names an unknown value; the arm
+        // records nothing, and the un-refined walk stays.
+        let mut zero_phis: HashMap<&str, HashMap<&str, bool>> = HashMap::new();
+        let mut phis_in: HashMap<usize, Vec<&str>> = HashMap::new();
+        {
+            let mut incoming: Vec<(&str, usize, &[(String, String)])> = Vec::new();
+            for (bi, b) in self.func.blocks.iter().enumerate() {
+                for inst in &b.instructions {
+                    if let InstKind::Phi { incoming: arms, .. } = &inst.kind
+                        && let Some(r) = inst.result.as_deref()
+                    {
+                        incoming.push((r, bi, arms));
+                    }
+                }
+            }
+            for (r, bi, arms) in &incoming {
+                let per_label: HashMap<&str, bool> = arms
+                    .iter()
+                    .filter_map(|(v, label)| {
+                        let zero = if v == NULL_OPERAND {
+                            Some(true)
+                        } else {
+                            v.parse::<i64>().ok().map(|n| n == 0)
+                        };
+                        zero.map(|z| (label.as_str(), z))
+                    })
+                    .collect();
+                if !per_label.is_empty() {
+                    zero_phis.insert(r, per_label);
+                    phis_in.entry(*bi).or_default().push(r);
+                }
+            }
+        }
+        // The branch conditions that test one of those `phi`s for zero.
+        let zero_tests: HashMap<&str, (&str, bool)> = self
+            .func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|i| match (&i.result, &i.kind) {
+                (Some(r), InstKind::ZeroTest { src, inverted }) => {
+                    Some((r.as_str(), (src.as_str(), *inverted)))
+                }
+                _ => None,
+            })
+            .collect();
+        let labels: Vec<&str> = self.func.blocks.iter().map(|b| b.label.as_str()).collect();
         // A `br` whose condition is a NULL test of a pointer decides that
         // pointer's NULL-ness, so hops that disagree about one pointer
         // describe no concrete execution (see `reaches_avoiding_consistent`).
@@ -2613,6 +2667,7 @@ impl<'a> Analysis<'a> {
         // each carrying the NULL test its branch condition is, if any, and
         // the sound NULL tests of the either-or's third arm (`kill_arms`).
         let mut kill_arms: HashMap<usize, (&Vec<String>, bool)> = HashMap::new();
+        let mut zero_branch: HashMap<usize, (&str, bool)> = HashMap::new();
         let mut arms: HashMap<usize, (Option<(&str, bool)>, Vec<(usize, bool)>)> = HashMap::new();
         for e in &self.edges {
             let (Some(&from), Some(&to)) = (idx.get(e.from.as_str()), idx.get(e.to.as_str()))
@@ -2634,12 +2689,30 @@ impl<'a> Analysis<'a> {
             {
                 kill_arms.insert(from, (roots, *flag));
             }
+            if let Some(c) = cond
+                && let Some((src, inverted)) = zero_tests.get(c)
+                && zero_phis.contains_key(src)
+            {
+                zero_branch.insert(from, (src, *inverted));
+            }
             let cond = cond.and_then(|c| null_test.get(c).copied());
             let side = matches!(e.label.as_deref(), Some("true"));
             let entry = arms.entry(from).or_insert((cond, Vec::new()));
             entry.1.push((to, side));
         }
-        !reaches_avoiding_consistent(def, via, ret, blocks, &arms, &kill_arms, rname)
+        !reaches_avoiding_consistent(
+            def,
+            via,
+            ret,
+            blocks,
+            &arms,
+            &kill_arms,
+            &zero_phis,
+            &phis_in,
+            &zero_branch,
+            &labels,
+            rname,
+        )
     }
 
     fn return_views(
@@ -4982,6 +5055,10 @@ fn reaches_avoiding_consistent(
     avoid: &BTreeSet<usize>,
     arms: &HashMap<usize, (Option<(&str, bool)>, Vec<(usize, bool)>)>,
     kill_arms: &HashMap<usize, (&Vec<String>, bool)>,
+    zero_phis: &HashMap<&str, HashMap<&str, bool>>,
+    phis_in: &HashMap<usize, Vec<&str>>,
+    zero_branch: &HashMap<usize, (&str, bool)>,
+    labels: &[&str],
     rname: &str,
 ) -> bool {
     if avoid.contains(&from) {
@@ -5009,6 +5086,19 @@ fn reaches_avoiding_consistent(
         for &(t, side) in targets {
             if avoid.contains(&t) {
                 continue;
+            }
+            // The edge this hop takes can be one a branch on a constant-arms
+            // `phi` refuses: the `phi`'s zero-ness recorded on the way in says
+            // which side this path's arm is on (`goto errout`'s error-code
+            // merge, the err==0 edge). A hop the arm cannot take describes no
+            // concrete execution.
+            if let Some((phi, inverted)) = zero_branch.get(&bi) {
+                let wants_zero = if *inverted { side } else { !side };
+                if let Some(&decided) = decisions.get(phi)
+                    && decided != wants_zero
+                {
+                    continue;
+                }
             }
             let mut next = decisions.clone();
             // The claim this view makes is about the `via -> to` hop, so the
@@ -5043,6 +5133,19 @@ fn reaches_avoiding_consistent(
                         next.insert(ptr, is_null);
                     }
                     _ => {}
+                }
+            }
+            // The constant-arms `phi`s defined in the block this hop enters
+            // take this hop's incoming value — record its zero-ness for the
+            // branches ahead. An incoming that is a register names an
+            // unknown value, and a fact from an earlier crossing goes stale.
+            if let Some(phis) = phis_in.get(&t) {
+                for phi in phis {
+                    if let Some(&z) = zero_phis[*phi].get(labels[bi]) {
+                        next.insert(phi, z);
+                    } else {
+                        next.remove(*phi);
+                    }
                 }
             }
             work.push((t, next));

@@ -385,6 +385,21 @@ new rows. `rps_sock_flow_sysctl`'s one row stays — the publish is
 guarded by `tag != old` and the skip edge needs allocation-freshness
 reasoning, the join `@asm_cmpxchg_maybe` pins for the pointer form.
 
+Mechanism 12 (`kernel-errout-phi`, #22), the fourth triage slice:
+`em_meta_change`'s two rows — the kernel's `goto errout` pattern. The
+error arms merge their error codes into one `phi` and the merge block
+branches on it before the return; the join reads (Live, Escaped, Null),
+settles on Live, and the err==0 edge to the return carries it — an edge
+only the published arm can take, since every other arm's error code is
+nonzero. The walk now tracks a constant-arms `phi`'s zero-ness the way
+it tracks a pointer's NULL-ness (crossing an edge records the incoming's
+zero-ness; a register incoming is an unknown value), and a `ZeroTest`
+branch on such a `phi` refuses the edges its recorded arm cannot take —
+a hop no arm can take describes no concrete execution. Measured vs #21:
+E0007 nl3 15→13, nlb 21→19, nfs3 83→83, ipr3 50→50 — exactly the two
+rows, adjudicated at source (the publish, `meta_delete`, or the NULL
+arm), zero new rows.
+
 Original text below.
 
 The postfilter's `_e0005` refutes two shapes of "stack pointer escapes via

@@ -110,6 +110,31 @@ fn tagged_xchg() {
 }
 
 #[test]
+fn errout_phi() {
+    // The kernel's `goto errout` pattern folds its error arms into one
+    // error-code `phi` and branches on it before the return (`if (err &&
+    // meta) meta_delete(meta)` in `em_meta_change`). The join reads (Live,
+    // Escaped, Null), settles on Live, and the err==0 edge to the return
+    // carries it — an edge only the published arm can take, since every
+    // other arm's error code is nonzero. The walk records the phi's
+    // zero-ness as it crosses each edge and refuses the hop its arm cannot
+    // take. The unknown control feeds one arm a register error code — no
+    // fact, the conservative walk, the row stays — and the leak control
+    // discharges nothing.
+    check_fixture_opts(
+        include_str!("ir/errout-phi.ll"),
+        &CheckOptions {
+            escape_on_call: true,
+            ..CheckOptions::default()
+        },
+        &[
+            ("@errout_phi_unknown", "E0007"),
+            ("@errout_phi_leak", "E0007"),
+        ],
+    );
+}
+
+#[test]
 fn same_statement_arms() {
     // The kernel's alloc-profiling `if` splits one kzalloc into two calls that
     // share the statement's !dbg location. The loop backedge makes each arm's
