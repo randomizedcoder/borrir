@@ -67,21 +67,45 @@ fn tagged_field_publish() {
     // The kernel's tagged-pointer publish: `m->data = (unsigned long) tm`
     // stores the ptrtoint image into an integer field of a container that
     // outlives the frame. The image keeps the pointer's provenance, so the
-    // store is a hand-off; arithmetic on the image (tag bits) still kills
-    // provenance and keeps the row.
+    // store is a hand-off; so does the tag `or` on the image — one side
+    // carries provenance, the other is an integer with none, so the result
+    // is the same pointer with tag bits set. ORing two images together mixes
+    // pointers: provenance dies there and keeps the row.
     let ir = include_str!("ir/tagged-field.ll");
     let result = check_fixture(
         ir,
         &[
             ("@tagged_local", "E0007"),
-            ("@tagged_masked", "E0007"),
+            ("@tagged_or_two_images", "E0007"),
+            ("@tagged_or_two_images", "E0007"),
             ("@tagged_contained", "E0007"),
         ],
     );
     assert!(
-        result.diagnostics[2]
-            .message
-            .contains("owned allocation `%own` leaks")
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.function == "@tagged_contained"
+                && d.message.contains("owned allocation `%own` leaks"))
+    );
+}
+
+#[test]
+fn tagged_xchg() {
+    // The kernel's tagged xchg publish (`store_rps_dev_flow_table_cnt`): the
+    // allocation is tagged (`or` on the `ptrtoint` image) and published
+    // through an inline-asm `xchg`, whose operand list the parser reaches
+    // (`elementtype`). The image keeps provenance through the tag `or`, so a
+    // callee that may keep the image keeps the allocation — the tagged image
+    // hands off exactly like a pointer operand, and the store form pins the
+    // same reading without the asm. The leak control never publishes.
+    check_fixture_opts(
+        include_str!("ir/tagged-xchg.ll"),
+        &CheckOptions {
+            escape_on_call: true,
+            ..CheckOptions::default()
+        },
+        &[("@tagged_xchg_leak", "E0007")],
     );
 }
 
