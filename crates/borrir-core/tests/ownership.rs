@@ -63,6 +63,29 @@ fn true_guard() {
 }
 
 #[test]
+fn tagged_field_publish() {
+    // The kernel's tagged-pointer publish: `m->data = (unsigned long) tm`
+    // stores the ptrtoint image into an integer field of a container that
+    // outlives the frame. The image keeps the pointer's provenance, so the
+    // store is a hand-off; arithmetic on the image (tag bits) still kills
+    // provenance and keeps the row.
+    let ir = include_str!("ir/tagged-field.ll");
+    let result = check_fixture(
+        ir,
+        &[
+            ("@tagged_local", "E0007"),
+            ("@tagged_masked", "E0007"),
+            ("@tagged_contained", "E0007"),
+        ],
+    );
+    assert!(
+        result.diagnostics[2]
+            .message
+            .contains("owned allocation `%own` leaks")
+    );
+}
+
+#[test]
 fn same_statement_arms() {
     // The kernel's alloc-profiling `if` splits one kzalloc into two calls that
     // share the statement's !dbg location. The loop backedge makes each arm's

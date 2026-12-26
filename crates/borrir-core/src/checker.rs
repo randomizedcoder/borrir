@@ -1465,6 +1465,13 @@ impl<'a> Analysis<'a> {
                         | InstKind::IntToPtr {
                             copy_of: Some(_), ..
                         } => copies.get(res.as_str()).and_then(|v| prov.get(*v).cloned()),
+                        // The integer image of a pointer still names its allocation —
+                        // the kernel's tagged-pointer publish (`m->data = (unsigned
+                        // long) tm`) stores the `ptrtoint` result into an integer
+                        // field of a container that outlives the frame, and that store
+                        // is a hand-off. Arithmetic on the image (`or` tag bits in,
+                        // masks) is not derived: provenance dies there.
+                        InstKind::PtrToInt { src, .. } => prov.get(src).cloned(),
                         InstKind::GetElementPtr { base, indices, .. } => prov.get(base).map(|p| {
                             let mut np = p.clone();
                             if inst.meta.shared || inst.meta.readonly {
@@ -2590,7 +2597,17 @@ impl Transfer<'_> {
                 val_is_ptr: true,
                 ptr,
                 ..
-            } => {
+            }
+            // The value can also be the integer image of a pointer (`m->data =
+            // (unsigned long) tm`): `ptrtoint` keeps the provenance, so the
+            // store is judged exactly like a pointer store.
+            | InstKind::Store {
+                val,
+                ptr,
+                val_is_ptr: false,
+                ..
+            } if self.prov.contains_key(val.as_str()) =>
+            {
                 // Stored into memory that outlives this frame: a parameter's or a
                 // global's memory, or a pointer loaded from memory (no known
                 // root). A store into a local alloca is not; a store into a heap
