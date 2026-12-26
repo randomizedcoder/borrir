@@ -299,7 +299,17 @@ accepts a value that carries it, so the image stored into outliving
 memory is a hand-off like a pointer store — em_text 6 + em_canid 2
 rows cleared, both adjudicated, zero new; the masked form and the
 `inttoptr` reload side stay as the deferred K6 half), then the
-`proc_do*` field-stability fact for `proc_tcp_fastopen_key`. The either-or
+~~`proc_do*` field-stability fact for `proc_tcp_fastopen_key`~~ **done in
+#17** (`kernel-procdo-readonly`: the `proc_do*` handlers take the table
+`const struct ctl_table *`, so the rule grants the table parameter the
+real `readonly` attribute and the calls-over-the-address collections
+skip an argument the callee receives read-only — a store into
+`tbl.data` survives `proc_dostring(&tbl)`. The skip is declare-only
+(`!has_body`): honoring LLVM's inferred `readnone` on internal helpers
+unblocked the list-walk shapes' `ctx.names` loads, measured +12 on
+nfs3, so in-module callees stay out. nlb 87→81 — the 6
+`proc_tcp_fastopen_key` rows — everything else byte-identical, zero
+new rows). The either-or
 correlated-phi family stays a separate deferred item — the crossed
 publish's walk is its partial cousin (a two-pointer correlate, not the
 either-or publish). Original text below.

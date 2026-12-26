@@ -107,6 +107,30 @@ fn same_statement_arms() {
 }
 
 #[test]
+fn field_stable_call() {
+    // A callee that receives the slot's address `readonly` cannot have
+    // written it — the sysctl `proc_do*` handlers take the table
+    // `const struct ctl_table *` — so the store into `tbl.data` survives
+    // `proc_dostring(&tbl)` and the reload names the stored pointer. Without
+    // the attribute the callee may rewrite the field and the reload names
+    // nothing (the `proc_tcp_fastopen_key` shape).
+    let ir = include_str!("ir/field-stable-call.ll");
+    let result = check_fixture(
+        ir,
+        &[
+            ("@field_slot_plain_call_still_blocks", "E0007"),
+            ("@slot_plain_call_before_load_still_blocks", "E0007"),
+        ],
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .all(|d| !d.function.contains("readonly"))
+    );
+}
+
+#[test]
 fn slot_call_order() {
     // The call that takes the slot's address can have written the slot when
     // it returns, so a load after it names no root; a call after the load

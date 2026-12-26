@@ -107,6 +107,64 @@ after K2b.
 
 ## Work log
 
+### 2026-12-26 — K5's eighth PR: the `proc_do*` field-stability fact
+
+Mechanism 8's own residue: `proc_tcp_fastopen_key`'s 6 rows
+(sysctl_net_ipv4.c:363). The sibling shapes cleared in #10 because a
+fill callee's argument escaped the roots before `proc_dostring(&tbl)`;
+this function has no fill callee, so the only always-taken hand-off was
+the `kfree(tbl.data)` reload — which the whole-struct call blocked (a
+callee that sees `&tbl` may rewrite the field). The fix is the fact the
+note named: **the `proc_do*` handlers take the table `const struct
+ctl_table *`** (kernel/sysctl.c:179 `proc_dostring` — it reads and
+writes through `tbl.data`'s pointee but never stores to the field), so
+the rule grants the table parameter the real LLVM `readonly`
+attribute (`ownership.py`'s new `"readonly": [N]` rule key) and the
+calls-over-the-address collections skip an argument the callee
+receives read-only — a store into `tbl.data` survives `proc_dostring(&tbl)`
+and the reload names it.
+
+Scoping: the skip fires only for callees **whose body this module does
+not carry** (`!has_body` — a rules fact about an external callee). An
+in-module callee is left out on purpose: LLVM's function-attrs infers
+`readnone` on internal helpers (list.h's `list_is_head`), and honoring
+it unblocked the `ctx.names` loads in the list-walk shapes — measured
++11/+12 rows on nfs3 (`nfsd4_list_rec_dir`: E0002/E0008 built on the
+initializer's self-pointer reaching the walk phis). The scoping keeps
+this PR to one shape.
+
+Fixtures (`tests/ir/field-stable-call.ll`): the struct field and the
+plain slot each gain a read-only callee between the store and the
+reload (clean) beside the plain-callee controls (E0007, the existing
+`field_slot_struct_call_between`/`call_before_load_still_blocks`
+pins). 69 tests, `nix fmt`, `nix flake check`, the probe matrix
+(identical to #16), and both xtcp2 selftests (22/0, 12/0) green.
+
+Measured (vs #16's state): netlink broad **87 → 81** (the 6 rows),
+netlink canonical / NFS / iproute2 **byte-identical** — zero new rows.
+
+What I may have wrong:
+
+- The rule's member list is hand-checked against kernel/sysctl.c's
+  `proc_do*` family (all take `const struct ctl_table *` as parameter
+  0); a future member that writes the table would be mis-trusted by
+  the regex.
+- The skip trusts the declare's `readonly` wherever it appears for an
+  external callee — including one some other tooling might add — but
+  no corpus declare carries it today outside the rules rewrites
+  (clang does not emit `readonly` on external declares).
+- The **enclosing-object reach is still unmodeled** (a known boundary,
+  see the findings record): `iterate_dir(&ctx.ctx)` — a call over a
+  sub-object — can rewrite `ctx.names` through `container_of` but is
+  recorded only for overlapping paths. It stayed masked in the corpus
+  because the list walk's own `list_is_head(&ctx.names)` guard overlaps
+  the field and blocks. I measured closing it (blocking all fields of
+  the struct alloca): it clears nfs3's 6 pre-existing `nfsd4_list_rec_dir`
+  E0008 rows but costs 7 new E0007 rows (the `nfs4_call_sync(...,
+&res.seq_res, ...)` family — the callee sees a sibling sub-object and
+  does not actually write the pointer field), net +1 on nfs3. Deferred
+  as its own item; fixtures drafted in `/tmp/m7w/subobject-fixtures.ll`.
+
 ### 2026-12-26 — K5's seventh PR: the tagged-pointer publish
 
 Mechanism 6, the integer-typed container field. The witness was
