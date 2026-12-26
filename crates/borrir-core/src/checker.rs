@@ -1018,6 +1018,134 @@ impl<'a> Analysis<'a> {
                 ptr_slots.insert(res.as_str());
             }
         }
+
+        // Stack-struct fields are slots too, but their identity is the alloca
+        // and the constant index path, not the `getelementptr` register — the
+        // kernel's `struct ctl_table tbl` handlers store `tbl.data`, test and
+        // free it through a fresh `getelementptr` per statement. A field with
+        // two stored pointers, or with any non-pointer store overlapping its
+        // bytes, is ambiguous and not followed, the same rule as for plain
+        // slots.
+        let struct_allocas: HashSet<&str> = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|i| match (&i.result, &i.kind) {
+                (Some(res), InstKind::Alloca { ty }) if ty != "ptr" => Some(res.as_str()),
+                _ => None,
+            })
+            .collect();
+        let gep_indices: HashMap<&str, Vec<String>> = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|i| match (&i.result, &i.kind) {
+                (
+                    Some(res),
+                    InstKind::GetElementPtr {
+                        indices,
+                        base,
+                        source_ty,
+                    },
+                ) if !base.starts_with('@') && source_ty != "ptr" => {
+                    Some((res.as_str(), indices.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        let field_key =
+            |ptr: &str| field_slot_key(ptr, &derived_from, &gep_indices, &struct_allocas);
+        let mut field_unique: HashMap<String, Option<&str>> = HashMap::new();
+        let mut field_stores: HashMap<String, Vec<(&str, usize, usize)>> = HashMap::new();
+        let mut field_calls: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut field_paths: Vec<(String, bool)> = Vec::new(); // key, opaque
+        let mut field_keys: HashSet<String> = HashSet::new();
+        // Stores first: a field becomes a key only once something is stored
+        // into it, and the calls below are keyed on those — including a call
+        // that runs before the first store (the entry `memset` over the
+        // whole struct, in the kernel's handlers), which can still be a
+        // field's last writer on a path the stores do not cover.
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for (ii, inst) in blk.instructions.iter().enumerate() {
+                match &inst.kind {
+                    InstKind::Store {
+                        val,
+                        val_is_ptr: true,
+                        ptr,
+                        ..
+                    } => {
+                        if let Some(key) = field_key(ptr.as_str()) {
+                            let entry = field_unique
+                                .entry(key.clone())
+                                .or_insert(Some(val.as_str()));
+                            if *entry != Some(val.as_str()) {
+                                *entry = None;
+                            }
+                            field_stores.entry(key.clone()).or_default().push((
+                                val.as_str(),
+                                bi,
+                                ii,
+                            ));
+                            field_keys.insert(key);
+                        }
+                    }
+                    InstKind::Store {
+                        ptr,
+                        val_is_ptr: false,
+                        ..
+                    } => {
+                        if let Some(key) = field_key(ptr.as_str()) {
+                            field_paths.push((key, true));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for (ii, inst) in blk.instructions.iter().enumerate() {
+                let InstKind::Call { callee, args, .. } = &inst.kind else {
+                    continue;
+                };
+                if SLOT_NEUTRAL_INTRINSIC_PREFIXES
+                    .iter()
+                    .any(|p| callee.starts_with(p))
+                {
+                    continue;
+                }
+                for arg in args {
+                    if !arg.is_ptr {
+                        continue;
+                    }
+                    // A call over the field's own address, over any
+                    // overlapping sub-object of the same struct, or over the
+                    // whole struct: the callee may write the field. A dynamic
+                    // `getelementptr` into the struct is every field, the
+                    // same as the whole struct itself.
+                    let arg_key = field_key(arg.value.as_str());
+                    let arg_alloca = arg_key.as_deref().and_then(field_alloca_of).or_else(|| {
+                        resolve_alloca(arg.value.as_str(), &derived_from, &struct_allocas)
+                    });
+                    if arg_alloca.is_none() {
+                        continue;
+                    }
+                    for k in field_keys.iter() {
+                        let hit = match &arg_key {
+                            Some(ak) => field_paths_overlap(k, ak),
+                            None => field_alloca_of(k) == arg_alloca,
+                        };
+                        if hit {
+                            field_calls.entry(k.clone()).or_default().push((bi, ii));
+                        }
+                    }
+                }
+            }
+        }
+        let field_opaque = |key: &str| {
+            field_paths
+                .iter()
+                .any(|(k, opaque)| *opaque && field_paths_overlap(k, key))
+        };
         let mut opaque_slot_writes: HashSet<&str> = HashSet::new();
         for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
             let InstKind::Store {
@@ -1126,6 +1254,20 @@ impl<'a> Analysis<'a> {
         // callee can have written the slot yet: the C null guard right after the
         // assignment (`if (!p) return -1;`) reads the slot before the callee ever sees
         // it, so its test can clear the allocation the same way a direct test does.
+        // The fields that carry exactly one pointer and no opaque write are
+        // followed the same way `slot_contents` follows plain slots; the call
+        // guards inside `slot_load_names_last_store` do the passed-on work
+        // (`proc_dostring(&tbl)` cannot have written `tbl.data` before the
+        // load that precedes it).
+        let mut field_contents: HashMap<String, &str> = HashMap::new();
+        for (k, v) in field_unique.iter() {
+            if let Some(v) = v
+                && !field_opaque(k)
+            {
+                field_contents.insert(k.clone(), *v);
+            }
+        }
+
         let mut copies: HashMap<&str, &str> = HashMap::new();
         for (bi, blk) in func.blocks.iter().enumerate() {
             for (ii, inst) in blk.instructions.iter().enumerate() {
@@ -1136,17 +1278,32 @@ impl<'a> Analysis<'a> {
                     InstKind::Load {
                         ptr,
                         loads_ptr: true,
-                    } => followed_slots.get(ptr.as_str()).copied().or_else(|| {
-                        slot_load_names_last_store(
-                            ptr,
-                            bi,
-                            ii,
-                            &slot_store_pos,
-                            &slot_call_pos,
-                            &slot_contents,
-                            &succs,
-                        )
-                    }),
+                    } => field_key(ptr.as_str())
+                        .filter(|k| field_contents.contains_key(k))
+                        .and_then(|k| {
+                            slot_load_names_last_store(
+                                &k,
+                                bi,
+                                ii,
+                                &field_stores,
+                                &field_calls,
+                                &field_contents,
+                                &succs,
+                            )
+                        })
+                        .or_else(|| {
+                            followed_slots.get(ptr.as_str()).copied().or_else(|| {
+                                slot_load_names_last_store(
+                                    ptr,
+                                    bi,
+                                    ii,
+                                    &slot_store_pos,
+                                    &slot_call_pos,
+                                    &slot_contents,
+                                    &succs,
+                                )
+                            })
+                        }),
                     InstKind::IntToPtr {
                         copy_of: Some(p), ..
                     } => Some(p.as_str()),
@@ -4070,15 +4227,116 @@ fn blocks_reachable_avoiding_set(
 /// load names nothing. A refinement or a free through such a load lowers the
 /// named root's state, so "the last store" has to be exact on every path, not a
 /// guess over everything ever stored there.
-fn slot_load_names_last_store<'a>(
+/// The struct `alloca` a register addresses, if any — the register itself,
+/// or through bit casts and `getelementptr`s of it.
+fn resolve_alloca<'a>(
+    reg: &'a str,
+    derived_from: &HashMap<&'a str, &'a str>,
+    struct_allocas: &HashSet<&'a str>,
+) -> Option<&'a str> {
+    let mut base = reg;
+    for _ in 0..=derived_from.len() {
+        if struct_allocas.contains(base) {
+            return Some(base);
+        }
+        base = derived_from.get(base).copied()?;
+    }
+    None
+}
+
+/// The stack-struct field a pointer register addresses, as
+/// `<alloca>#<idx>,<idx>,…` — constant `getelementptr` indices walking from
+/// an `alloca` of a non-`ptr` type, through pointer bit casts. Two
+/// `getelementptr` instructions with the same path from the same alloca are
+/// the same slot, however many times the compiler re-materializes the
+/// address. `None` for anything else: plain `alloca ptr` slots (the
+/// direct-slot machinery below), dynamic indices, and pointers that are
+/// not stack struct fields.
+fn field_slot_key<'a>(
+    ptr: &'a str,
+    derived_from: &HashMap<&'a str, &'a str>,
+    gep_indices: &HashMap<&'a str, Vec<String>>,
+    struct_allocas: &HashSet<&'a str>,
+) -> Option<String> {
+    let mut base = ptr;
+    let mut path: Vec<String> = Vec::new();
+    for _ in 0..=derived_from.len() {
+        if struct_allocas.contains(base) {
+            let mut key = String::from(base);
+            key.push('#');
+            for (i, seg) in path.iter().enumerate() {
+                if i > 0 {
+                    key.push(',');
+                }
+                key.push_str(seg);
+            }
+            return Some(key);
+        }
+        if let Some(idxs) = gep_indices.get(base) {
+            if idxs.iter().any(|i| i.parse::<i64>().is_err()) {
+                return None;
+            }
+            let mut seg = idxs.clone();
+            seg.extend(path);
+            path = seg;
+            base = derived_from[base];
+        } else {
+            base = derived_from.get(base).copied()?;
+        }
+    }
+    None
+}
+
+/// The struct `alloca` half of a field-slot key.
+fn field_alloca_of(key: &str) -> Option<&str> {
+    key.split_once('#').map(|(a, _)| a)
+}
+
+/// Whether one field-slot key's bytes overlap another's: the same struct
+/// `alloca`, and either index path a prefix of the other (a store into the
+/// array at `[0,1]` writes the bytes of every `[0,1,k]`; a store into
+/// `[0,1,0]` writes inside `[0,1]`). The empty path is the whole struct: it
+/// overlaps every field of its own struct and nothing of another's — the
+/// `store i32 0` that initializes a plain scalar `alloca` is not a write to
+/// some other struct's field.
+fn field_paths_overlap(a: &str, b: &str) -> bool {
+    let ((aa, ap), (ba, bp)) = match (a.split_once('#'), b.split_once('#')) {
+        (Some(x), Some(y)) => (x, y),
+        _ => return false,
+    };
+    aa == ba && path_prefix(ap, bp)
+}
+
+/// Whether one constant index path is a prefix of the other, so either's
+/// bytes contain the other's; the empty path — the whole struct — is a
+/// prefix of every path.
+fn path_prefix(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    let mut ai = a.split(',');
+    let mut bi = b.split(',');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, _) | (_, None) => return true,
+            (Some(x), Some(y)) if x == y => {}
+            _ => return false,
+        }
+    }
+}
+
+fn slot_load_names_last_store<'a, SK>(
     slot: &str,
     bi: usize,
     ii: usize,
-    stores: &HashMap<&'a str, Vec<(&'a str, usize, usize)>>,
-    calls: &HashMap<&'a str, Vec<(usize, usize)>>,
-    unique: &HashMap<&'a str, &'a str>,
+    stores: &HashMap<SK, Vec<(&'a str, usize, usize)>>,
+    calls: &HashMap<SK, Vec<(usize, usize)>>,
+    unique: &HashMap<SK, &'a str>,
     succs: &[Vec<usize>],
-) -> Option<&'a str> {
+) -> Option<&'a str>
+where
+    SK: std::hash::Hash + Eq + std::borrow::Borrow<str>,
+{
     let stored = stores.get(slot)?;
     // A call at the query position is the query itself: a frees-rule call asking what the
     // slot holds at that call cannot have written the slot before its own entry, and a load
@@ -4106,8 +4364,12 @@ fn slot_load_names_last_store<'a>(
     }
     // A call over the address in this block — even before the load — means the
     // callee may have written the slot; nothing after it in the block names a
-    // store.
-    if called.iter().any(|&(cb, _)| cb == bi) {
+    // store. A call *after* the load has not run yet when the load executes,
+    // so only a call at an earlier position in this block blocks: `fill(&p);
+    // use(p); other(&p);` reads the slot after the first call and before the
+    // second, and the store it names is still the last one the function put
+    // there.
+    if called.iter().any(|&(cb, ci)| cb == bi && ci < ii) {
         return None;
     }
     let store_blocks: Vec<usize> = {
@@ -4117,14 +4379,18 @@ fn slot_load_names_last_store<'a>(
         bs
     };
     // One stored pointer: every path to the load passes a store of it, and no
-    // call over the address can reach the load.
+    // call over the address can sit between that store and the load — a call
+    // that must pass the store's block before reaching the load cannot be the
+    // last writer, since the store overwrote it. A call after the load in
+    // this block has not run yet either.
     if let Some(val) = unique.get(slot) {
         let store_block_set: HashSet<usize> = store_blocks.iter().copied().collect();
         let any_store_on_every_path =
             !blocks_reachable_avoiding_set(0, &store_block_set, succs).contains(&bi);
-        let no_call_reaches = !called
-            .iter()
-            .any(|&(cb, _)| blocks_reachable_from(cb, succs).contains(&bi));
+        let no_call_reaches = !called.iter().any(|&(cb, ci)| {
+            (cb != bi || ci < ii)
+                && blocks_reachable_avoiding_set(cb, &store_block_set, succs).contains(&bi)
+        });
         if any_store_on_every_path && no_call_reaches {
             return Some(val);
         }
@@ -4132,10 +4398,11 @@ fn slot_load_names_last_store<'a>(
     }
     // Several stored pointers. The store whose block every path to the load
     // passes is the last one on each of those paths, unless another store can
-    // sit between that block and the load.
+    // sit between that block and the load — or a call can, including one in
+    // this block only when it runs before the load.
     if called
         .iter()
-        .any(|&(cb, _)| blocks_reachable_from(cb, succs).contains(&bi))
+        .any(|&(cb, ci)| (cb != bi || ci < ii) && blocks_reachable_from(cb, succs).contains(&bi))
     {
         return None;
     }
