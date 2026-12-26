@@ -648,3 +648,32 @@ adjudicated rows all compile one statement per line.
 Inventory rows resolved: mechanism 9's tail takes the seven functions
 above; mechanism 1's note ("`sf_setstate` 6 stay") is corrected —
 they were the inline-chain arms, not the post-free publish.
+
+Part 11 — the region hand-off (K5 slice 2, #20, 2026-12-26): the
+deferred slice from part 10 is measured clear. `br_switchdev_mdb_notify`
+(br_switchdev.c:692, 6 rows) stores `complete_info` into the stack-struct
+field `mdb.obj.complete_priv` and hands `&mdb.obj` — an *ancestor* of the
+field — to `switchdev_port_obj_add`, which may keep the region on
+success; `kfree(complete_info)` runs only on the failure path
+(br_switchdev.c:711). The escape-on-call hand-off looked up the exact
+argument register in `slot_contents` (plain `alloca ptr` slots only), so
+the stored pointer never escaped. The new rule: a callee that may keep a
+region may keep, free, or replace what any slot within it holds — the
+one pointer each covered stack-struct field slot carries (mechanism 4's
+`field_contents`; the ancestor test is the field-slot key's
+comma-boundary prefix) escapes with `contents=true` at the call.
+Measured vs #19: E0007 25→19 (nl3), 31→25 (nlb), 83→83 (nfs3), 50→50
+(ipr3) — exactly the six rows, adjudicated at source (the add call
+publishes on success, the failure path frees), zero new rows. Boundary:
+the map is position-insensitive like `slot_contents` (a publish before
+the store would wrongly clear — the corpus's order is store, then
+publish), and it covers stack fields only; a heap region's contents
+cascade through `escape` as before.
+
+The E0007 remainder after this slice (nl3: 19): the
+`store_rps_dev_flow_table_cnt` tail (4), the 2-row families
+(`em_meta_change`, `u32_change`, `ila_add_mapping`, `pktgen_add_device`,
+`bpf_convert_filter`, `br_vlan_add`), and the 1-row leftovers
+(`rps_sock_flow_sysctl`, `rtnl_create_link`,
+`ptr_ring_resize_multiple_bh_noprof`). nlb adds `udp_tunnel_nic_alloc`,
+`fib_trie_unmerge`, `fib_create_info` (2 each).
