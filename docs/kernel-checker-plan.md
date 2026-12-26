@@ -400,6 +400,23 @@ E0007 nl3 15→13, nlb 21→19, nfs3 83→83, ipr3 50→50 — exactly the two
 rows, adjudicated at source (the publish, `meta_delete`, or the NULL
 arm), zero new rows.
 
+Mechanism 13 (`kernel-pub-after-borrow`, #23), the fifth triage slice:
+`u32_change`'s two rows — the percpu `n->pf` pointer only implicitly
+published (`rcu_assign_pointer(*ins, n)`). Two independent links each
+broke the discharge, and the rows only cleared together: the flex-array
+copy (`unsafe_memcpy(&n->sel, s, sel_size)` → `llvm.memcpy` into one
+field) used to release every field's copy of the node at object
+granularity — the errout path's reload of `n->pf` then named nothing —
+so the intrinsic now removes only the written field's entry; and the
+publish after the borrow (`tcf_exts_init(&n->exts, ...)` escapes the
+container without its contents, so its root is Escaped long before the
+publish) used to skip the contents cascade for a root it did not newly
+escape — a hand-off with contents speaks for what the object holds now,
+so the cascade also runs through a root handed off before. Measured vs
+#22: E0007 nl3 13→11, nlb 19→17, nfs3 83→83, ipr3 50→50 — exactly the
+two rows, adjudicated at source (the publish carries `n->pf`, the
+errout path frees it, or the NULL arm never allocated), zero new rows.
+
 Original text below.
 
 The postfilter's `_e0005` refutes two shapes of "stack pointer escapes via
