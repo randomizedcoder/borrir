@@ -3114,6 +3114,19 @@ impl Transfer<'_> {
                     .entry(r.clone())
                     .or_default()
                     .insert(pos.0);
+            } else if contents
+                && requires_drop(self.roots, r)
+                && matches!(state.get(r), Some(OwnState::Escaped))
+            {
+                // A hand-off with contents speaks for what the object holds
+                // now even when the root itself was handed off before: a
+                // borrow (`tcf_exts_init(&n->exts, ...)`) escapes the object
+                // without its contents, and the later publish (`*ins = n`)
+                // hands both over — the container's field keeps its pointer,
+                // and the store takes the whole object. A root freed or
+                // moved before the store took nothing with it, so only the
+                // still-handed-off root cascades.
+                work.push(r.clone());
             }
         }
         if !contents {
@@ -4421,8 +4434,32 @@ impl<'a, 'c> HeapFields<'a, 'c> {
                         ArgEffect::Read if !*is_asm => {}
                         // `llvm.memset` and `llvm.memcpy` overwrite a field and release
                         // nothing, so the field holds no pointer this function knows of.
+                        // The intrinsic's address names one field when its path is
+                        // constant (`unsafe_memcpy(&n->sel, s, sel_size)`, the flex-array
+                        // copy): a constant path is that field alone under the alias
+                        // discipline, so the copies of the object's other fields survive
+                        // (`n->pf`'s stays visible for the errout path's
+                        // `free_percpu(n->pf)`). A dest that names the object releases
+                        // every field's copy.
                         ArgEffect::Write if callee.starts_with(LLVM_INTRINSIC_PREFIX) => {
-                            values.retain(|(obj, _), _| !self.may_write(root, obj));
+                            // `defs` spells every instruction-result register in
+                            // the maps' own lifetime, so the address is re-read
+                            // through it: an argument that is not one (a global,
+                            // a parameter) can only name the whole object, which
+                            // the root-less retain below already covers.
+                            let field = self
+                                .defs
+                                .get_key_value(arg.value.as_str())
+                                .and_then(|(k, _)| self.address(k))
+                                .and_then(|a| {
+                                    a.path.filter(|p| !p.is_empty()).map(|p| (a.root, p))
+                                });
+                            match field {
+                                Some((root, path)) => {
+                                    values.remove(&(root, path));
+                                }
+                                None => values.retain(|(obj, _), _| !self.may_write(root, obj)),
+                            }
                         }
                         ArgEffect::Read | ArgEffect::Write => self.clobber(root, values),
                     }

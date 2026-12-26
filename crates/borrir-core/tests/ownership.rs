@@ -135,6 +135,34 @@ fn errout_phi() {
 }
 
 #[test]
+fn heap_pub_after_borrow() {
+    // `u32_change`'s two links, which only clear together. The flex-array
+    // copy (`unsafe_memcpy(&n->sel, s, sel_size)` -> `llvm.memcpy` into one
+    // field) used to release every field's copy of the object — the errout
+    // path's reload of `n->pf` then named nothing, and its
+    // `free_percpu(n->pf)` discharged nothing. And the publish after the
+    // borrow (`tcf_exts_init(&n->exts, ...)` escapes the container without
+    // its contents; `rcu_assign_pointer(*ins, n)` hands it over later) has
+    // to speak for the contents even though the container was already
+    // handed off once. The controls: the freed container takes nothing with
+    // it (the publish through it is a use-after-free beside the row), and
+    // the intrinsic that overwrites the field itself releases that field's
+    // copy — the buffer is genuinely gone from the object.
+    check_fixture_opts(
+        include_str!("ir/heap-pub-after-borrow.ll"),
+        &CheckOptions {
+            escape_on_call: true,
+            ..CheckOptions::default()
+        },
+        &[
+            ("@publish_after_free", "E0002"),
+            ("@publish_after_free", "E0007"),
+            ("@memcpy_same_field", "E0007"),
+        ],
+    );
+}
+
+#[test]
 fn same_statement_arms() {
     // The kernel's alloc-profiling `if` splits one kzalloc into two calls that
     // share the statement's !dbg location. The loop backedge makes each arm's
