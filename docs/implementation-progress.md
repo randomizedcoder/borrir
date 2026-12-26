@@ -107,6 +107,77 @@ after K2b.
 
 ## Work log
 
+### 2026-12-26 — K5's sixth PR: the loop-carried same-statement arms
+
+Mechanism 3, the loop-carried maybe-alloc. The witness was
+`net/core/dev.c` `__netif_set_xps_queue` (2 rows): the kernel's alloc
+profiling (`CONFIG_MEM_ALLOC_PROFILING`) expands one `kzalloc` statement
+into two calls — the tagged one behind `mem_alloc_profiling_enabled()`,
+the plain one on the other arm — that share the statement's `!dbg`
+location and merge into one `phi`. The map loop carries that `phi`
+around its backedge, which makes each arm's block CFG-reachable from the
+other, so `null_tested_roots`' "another value after the allocation"
+guard refused the exit test of the loop-carried `phi` (and the merge's
+own null test at the `-ENOMEM` return), and one allocation statement
+kept two leak rows.
+
+The fix is the plan's own shape: **same-statement arms count as one
+allocation for the reachability guard.** The parser now keeps an
+instruction's `!dbg !N` reference (`Instruction::dbg_loc`, equality of
+the id is equality of the `(scope, line)` pair — the metadata table
+itself is not parsed), and the guard does not count a leaf from an arm
+that shares the root's location: the arms cannot both be live, and on
+every path that runs one the `phi` under test was already non-NULL, so
+the other arm never re-runs.
+
+Fixtures (`tests/ir/same-statement-arms.ll`, `llvm-as`-valid with the
+metadata table): the one-statement loop is clean, the same loop with
+the two calls at different locations keeps both rows, and the
+one-statement loop without the publish keeps its rows. 66 tests,
+`nix fmt`, `nix flake check`, the `/tmp/k5-probe/` matrix (identical to
+#14), and both xtcp2 selftests (22/0, 12/0) green.
+
+Measured (vs #14's state, the four scans' base dirs):
+
+| scan | #14 | now | delta |
+| ---- | --- | --- | ----- |
+| nl3  | 79  | 71  | −8    |
+| nlb  | 103 | 95  | −8    |
+| nfs3 | 136 | 126 | −10   |
+| ipr3 | 54  | 54  | 0     |
+
+Every cleared pair is one statement's arms sharing a `!dbg` location,
+and each was adjudicated at the source: `__netif_set_xps_queue`
+(dev.c:2986, the witness), `genl_allocate_reserve_groups`
+(genetlink.c:424), `tcf_gate_copy_entries` (act_gate.c:250),
+`parse_sched_list` (sch_taprio.c:1220), `nlm_alloc_call`
+(clntproc.c:211), `ext_tree_insert` (extent_tree.c:302),
+`__nfs4_copy_file_range` (nfs4file.c:169),
+`pnfs_layout_collect_deviceid_refs_byserver` (pnfs.c:3082), and
+`xprt_alloc` (xprt.c:1927) — on every path each allocation is either
+handed off (`list_add` into a container, a publish, a return) or the
+exit owns nothing (the allocation failed). Zero new rows on all four
+scans; every non-E0007 code is byte-identical.
+
+What I may have wrong:
+
+- The grouping is a source-level claim the CFG cannot verify: a path
+  that re-enters the allocation region around the loop backedge after
+  one arm succeeded is CFG-feasible (the loop-carried `phi`'s own null
+  test gates it, and pure reachability cannot read the value), so the
+  refinement treats it as the statement never re-running. A source
+  line that hand-writes two distinct allocations merged into one
+  null-tested `phi` would be over-refined the same way — no such line
+  in the scanned corpora, and the different-location control pins that
+  two statements keep their rows.
+- `dbg_loc` equality is `(scope, line)` at `-gline-tables-only`
+  granularity: two statements written on one physical line share a
+  location and would be grouped. The corpora compile with one
+  statement per line.
+- `defining_dbg_loc` scans the function for each root the guard asks
+  about, so `null_tested_roots` is quadratic in the worst case. The
+  four scans' wall time did not move measurably.
+
 ### 2026-12-24 — K5's fifth PR: the crossed publish
 
 Mechanism 5's note blamed the `DEBUG_LIST` add-valid guard
@@ -140,9 +211,9 @@ leak and still fires.
 The fix is an E0007 refinement, not a lattice change — `join(Escaped,
 Live) = Live` is the honest per-may answer, and making the hand-off
 sticky would hide real leaks. `escaped_on_every_path` asks the path
-question the merged state cannot: *does every path from the allocation to
+question the merged state cannot: _does every path from the allocation to
 this return edge pass a block where `escape` actually handed the root
-off?* Three pieces make it sound:
+off?_ Three pieces make it sound:
 
 - **The sites are the checker's own decisions** — `escape` records its
   block when it fires (`escape_sites`); the fixpoint gets a throwaway
@@ -162,7 +233,7 @@ off?* Three pieces make it sound:
   same SSA register `%297`, and one value cannot be NULL and non-NULL.
   Correlation is exact-register null tests only (no copies, no integer
   tests — documented limitation); the walk is budgeted (8192 states)
-  and past the budget reports *reachable*, so a row fires rather than
+  and past the budget reports _reachable_, so a row fires rather than
   being suppressed on a guess.
 
 Fixtures: `tests/ir/crossed-publish.ll` (the re-tested-pointer publish
@@ -180,12 +251,12 @@ path:…`; a hand-run clang-21 compile of `cases.c` misses
 Measured (all four scans, new binary + the 13-row rules with the
 `returns: "true"` fact; base = #9 `556de63`):
 
-| scan | #13 state | now | delta |
-| ---- | --------- | --- | ----- |
-| nl3  | 85        | 79  | −6: exactly the witness's 6 rows |
+| scan | #13 state | now | delta                                             |
+| ---- | --------- | --- | ------------------------------------------------- |
+| nl3  | 85        | 79  | −6: exactly the witness's 6 rows                  |
 | nlb  | 109       | 103 | −6: the same 6 rows (`net/` is nl3's subset here) |
-| nfs3 | 137       | 136 | −1: `bl_open_path` — see below |
-| ipr3 | 54        | 54  | 0 |
+| nfs3 | 137       | 136 | −1: `bl_open_path` — see below                    |
+| ipr3 | 54        | 54  | 0                                                 |
 
 0 new rows on all four. `bl_open_path`'s row (`fs/nfs/blocklayout/dev.c:387`)
 cleared as a true positive of the refinement: `devname` is passed to
@@ -199,7 +270,7 @@ follow-up.
 ## "What I may have wrong"
 
 - The walk counts paths through recorded escape blocks at block
-  granularity: a block where `escape` fired for the *merged* state is
+  granularity: a block where `escape` fired for the _merged_ state is
   counted for every path through it, including a path whose own state at
   that point was Null. Such a path claims no leak either way, so the
   unsound direction needs a path where the root is Live, the checker
@@ -215,7 +286,7 @@ follow-up.
   the findings note has candidates for exactly that.
 - The `returns: "true"` rules fact has no measured rows of its own in
   this PR: with the crossed-publish fix in place the witness clears
-  *without* the rule (the skip edge's state, not its existence, is what
+  _without_ the rule (the skip edge's state, not its existence, is what
   the join washes), so the fact is pinned by fixtures (`true-guard.ll`)
   and the folded-IR probe only. If a later triage finds it inert on the
   corpus, dropping the rules row is a rules-file change, not a checker

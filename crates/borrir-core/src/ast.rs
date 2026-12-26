@@ -219,6 +219,13 @@ pub struct Instruction {
     pub result: Option<String>,
     pub kind: InstKind,
     pub meta: PtrAttrs,
+    /// The instruction's `!dbg !N` reference, when present. Two calls that
+    /// share one are the compiler's expansion of one source statement — the
+    /// kernel's alloc-profiling `if` splits a single `kzalloc` into two arms
+    /// with the same location — and `null_tested_roots` reads that to treat
+    /// them as never concurrently live. The metadata table itself is not
+    /// parsed: equality of the id is equality of the (scope, line) pair.
+    pub dbg_loc: Option<u32>,
     pub span: Span,
 }
 

@@ -3308,6 +3308,17 @@ fn is_heap_root(roots: &BTreeMap<String, RootInfo>, r: &str) -> bool {
     roots.get(r).map(|ri| ri.kind) == Some(RootKind::HeapAlloc)
 }
 
+/// The `!dbg` location of the instruction that defines `reg`, when it has one. Two calls
+/// that share it are the compiler's expansion of one source statement (the kernel's
+/// alloc-profiling `if`); `null_tested_roots` groups same-location arms with it.
+fn defining_dbg_loc(func: &Function, reg: &str) -> Option<u32> {
+    func.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .find(|i| i.result.as_deref() == Some(reg))
+        .and_then(|i| i.dbg_loc)
+}
+
 /// The roots that an owned heap object still holds at a `ret` that returns `returned_roots`.
 /// A root is held while one of the objects the root is stored in is returned, or is not
 /// released and, when stored in objects itself, is held in turn. Objects that only hold each
@@ -5092,19 +5103,44 @@ fn null_tested_roots(
                 .iter()
                 .any(|i| i.result.as_deref() == Some(root.as_str()))
         })?;
-        let after_alloc = blocks_reachable_from(alloc_block, succs);
-        let other_value_after_alloc = leaves.iter().filter(|(v, _)| v != root).any(|(v, label)| {
-            block_index
-                .get(*label)
-                .map(|bi| {
-                    after_alloc.contains(bi)
-                        && (*v != NULL_OPERAND
-                            || !frees_root_in
-                                .get(root.as_str())
-                                .is_some_and(|blocks| blocks.contains(bi)))
+        // The arms of one source statement share a `!dbg` location: the kernel's
+        // alloc-profiling `if` splits a single `kzalloc` into a tagged and an untagged
+        // call, and the two calls cannot both be live. A leaf from such an arm is
+        // therefore not "another value" for the reachability guard — the loop backedge
+        // makes its block CFG-reachable from this root's allocation, but on every path
+        // that runs one arm the phi under test was already non-NULL, so the other arm
+        // never re-runs (`__netif_set_xps_queue`'s map loop). Two hand-written
+        // allocations that share a line would be over-refined by this; the corpora
+        // compile with one statement per line.
+        let same_stmt: HashSet<&str> = match defining_dbg_loc(func, root) {
+            Some(d) => leaves
+                .iter()
+                .filter_map(|(v, _)| {
+                    (v != root && is_heap_root(roots, v) && defining_dbg_loc(func, v) == Some(d))
+                        .then_some(*v)
                 })
-                .unwrap_or(true)
-        });
+                .collect(),
+            None => HashSet::new(),
+        };
+        let after_alloc = blocks_reachable_from(alloc_block, succs);
+        let other_value_after_alloc = leaves
+            .iter()
+            .filter(|(v, _)| v != root && !same_stmt.contains(*v))
+            .any(|(v, label)| {
+                block_index
+                    .get(*label)
+                    .map(|bi| {
+                        after_alloc.contains(bi)
+                            && (*v != NULL_OPERAND
+                                || !frees_root_in
+                                    .get(root.as_str())
+                                    .is_some_and(|blocks| blocks.contains(bi)))
+                    })
+                    .unwrap_or(true)
+            });
+        if std::env::var_os("BORRIR_DEBUG_NT").is_some() {
+            eprintln!("NT-GUARD root={root} ptr={ptr} other={other_value_after_alloc}");
+        }
         if other_value_after_alloc {
             return None;
         }
