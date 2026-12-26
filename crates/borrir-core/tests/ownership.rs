@@ -107,6 +107,20 @@ fn same_statement_arms() {
 }
 
 #[test]
+fn either_or_publish() {
+    // The kernel's either-or: the race's winner publishes the allocation and
+    // its loser frees it, and the join reads (Escaped, Freed) as MaybeFreed.
+    // Every path discharged the root its own way — publish, free, or the
+    // NULL arm of its own null test — so no leak is claimed; the phi-null
+    // form pins that the merge phi counts as a carrier. The control's hold
+    // arm discharges nothing and keeps its row.
+    check_fixture(
+        include_str!("ir/either-or-publish.ll"),
+        &[("@either_or_leak", "E0007")],
+    );
+}
+
+#[test]
 fn field_stable_call() {
     // A callee that receives the slot's address `readonly` cannot have
     // written it — the sysctl `proc_do*` handlers take the table
