@@ -468,6 +468,11 @@ fn parse_instruction(
 ) -> Result<Instruction, ParseError> {
     let (clean, meta_text) = strip_trailing_metadata(stmt);
     let meta = parse_attrs_from_text(meta_text);
+    let dbg_loc = meta_text.split("!dbg !").nth(1).and_then(|rest| {
+        rest.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|n| n.parse().ok())
+    });
 
     let (result, rhs) = split_assignment(clean);
     let rhs = rhs.trim();
@@ -538,6 +543,7 @@ fn parse_instruction(
         result,
         kind,
         meta,
+        dbg_loc,
         span,
     })
 }

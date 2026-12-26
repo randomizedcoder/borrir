@@ -281,8 +281,17 @@ witness rows were not the guard; they were the crossed publish, both
 hand-off out of the merged state. The fix asks, per return edge, whether
 every path from the allocation passes a block where `escape` fired,
 refusing CFG paths that decide one pointer's NULL-ness both ways —
-6 rows cleared on nl3 and nlb, 1 on nfs3, zero new on all four), then
-the loop-backedge null test, tagged fields, the `proc_do*`
+6 rows cleared on nl3 and nlb, 1 on nfs3, zero new on all four), then ~~the
+loop-backedge null test~~ **done in #15**
+(`kernel-same-statement-arms`: the witness was not the backedge itself
+but the alloc-profiling arms — one `kzalloc` statement expands into
+tagged/untagged calls that share its `!dbg` location, and the loop
+backedge made each arm's block CFG-reachable from the other, so the
+null-test guard refused both the loop-carried phi's exit test and the
+merge's own null test. The parser keeps the `!dbg` reference and the
+guard does not count a same-statement leaf as another value — 8 rows on
+nl3/nlb, 10 on nfs3, every cleared pair adjudicated at the source, zero
+new), then tagged fields, the `proc_do*`
 field-stability fact for `proc_tcp_fastopen_key`. The either-or
 correlated-phi family stays a separate deferred item — the crossed
 publish's walk is its partial cousin (a two-pointer correlate, not the

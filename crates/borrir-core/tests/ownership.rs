@@ -63,6 +63,27 @@ fn true_guard() {
 }
 
 #[test]
+fn same_statement_arms() {
+    // The kernel's alloc-profiling `if` splits one kzalloc into two calls that
+    // share the statement's !dbg location. The loop backedge makes each arm's
+    // block CFG-reachable from the other, which used to make the exit test of
+    // the loop-carried phi refuse to decide either root, so one allocation
+    // statement reported two leak rows. Same-location arms are one statement,
+    // never concurrently live; different locations stay two statements.
+    check_fixture(
+        include_str!("ir/same-statement-arms.ll"),
+        &[
+            ("@loop_two_statements", "E0007"),
+            ("@loop_two_statements", "E0007"),
+            ("@loop_two_statements", "E0007"),
+            ("@loop_two_statements", "E0007"),
+            ("@loop_same_statement_leak", "E0007"),
+            ("@loop_same_statement_leak", "E0007"),
+        ],
+    );
+}
+
+#[test]
 fn slot_call_order() {
     // The call that takes the slot's address can have written the slot when
     // it returns, so a load after it names no root; a call after the load
