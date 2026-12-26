@@ -291,8 +291,15 @@ null-test guard refused both the loop-carried phi's exit test and the
 merge's own null test. The parser keeps the `!dbg` reference and the
 guard does not count a same-statement leaf as another value — 8 rows on
 nl3/nlb, 10 on nfs3, every cleared pair adjudicated at the source, zero
-new), then tagged fields, the `proc_do*`
-field-stability fact for `proc_tcp_fastopen_key`. The either-or
+new), then ~~tagged fields~~ **done in #16**
+(`kernel-tagged-field`: the publish is `m->data = (unsigned long) tm` —
+the pointer rides the container's integer field. A `ptrtoint` of a
+root-carrying pointer now keeps its provenance, and the Store case
+accepts a value that carries it, so the image stored into outliving
+memory is a hand-off like a pointer store — em_text 6 + em_canid 2
+rows cleared, both adjudicated, zero new; the masked form and the
+`inttoptr` reload side stay as the deferred K6 half), then the
+`proc_do*` field-stability fact for `proc_tcp_fastopen_key`. The either-or
 correlated-phi family stays a separate deferred item — the crossed
 publish's walk is its partial cousin (a two-pointer correlate, not the
 either-or publish). Original text below.

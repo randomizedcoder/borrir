@@ -107,6 +107,65 @@ after K2b.
 
 ## Work log
 
+### 2026-12-26 — K5's seventh PR: the tagged-pointer publish
+
+Mechanism 6, the integer-typed container field. The witness was
+`net/sched/em_text.c` `em_text_change` (6 rows — one `kmalloc`
+statement's profiling × size-class inline arms) plus
+`em_canid.c` `em_canid_change` (2): the publish is
+`m->data = (unsigned long) tm` — the pointer rides the match's integer
+`data` field, freed later through the `inttoptr` in the destroy path.
+The store's value is a `ptrtoint` result, and the Store case of the
+transfer only judged pointer-typed values, so the hand-off was invisible
+and the allocation stayed Live at the `return 0`.
+
+The fix is the provenance half the note asked for: **a `ptrtoint` of a
+root-carrying pointer keeps its provenance** — the integer image still
+names its allocation — and the Store case accepts a value that carries
+provenance, so the image stored into memory that outlives the frame is
+a hand-off exactly like a pointer store, with the same destination
+analysis (escape into foreign memory, containment into an owned heap
+object). Arithmetic on the image — tag bits ORed in — is not derived;
+provenance dies there and the row stays.
+
+Fixtures (`tests/ir/tagged-field.ll`): the tagged publish is clean, the
+direct pointer store stays the control, the image stored into a local
+frame slot keeps its row (the frame dies), the masked image keeps its
+row, and the image stored into an owned heap object is containment
+(the holder's leak claims, the contained root does not). 67 tests,
+`nix fmt`, `nix flake check`, the probe matrix (identical to #14/#15),
+and both xtcp2 selftests (22/0, 12/0) green.
+
+Measured (vs #15's state):
+
+| scan | #15 | now | delta |
+| ---- | --- | --- | ----- |
+| nl3  | 71  | 63  | −8    |
+| nlb  | 95  | 87  | −8    |
+| nfs3 | 126 | 126 | 0     |
+| ipr3 | 54  | 54  | 0     |
+
+Both cleared functions adjudicated: `em_text_change` (em_text.c:88,
+`m->data = (unsigned long) tm`, `em_text_destroy` kfrees the
+`inttoptr` reload) and `em_canid_change` (em_canid.c:182, same idiom,
+`em_canid_destroy` kfrees it). Zero new rows on all four; every
+non-E0007 code is byte-identical — the destroy side's six `W0001`s on
+`em_text` stay as the reminder that the reader side is unchecked.
+
+What I may have wrong:
+
+- The hand-off is claimed for any outliving destination, not just
+  fields the reader reloads as a pointer: a `ptrtoint` image stored
+  into a caller's integer is treated as a publish even if the reader
+  only ever reads it as a number. That is the same may-answer
+  `--escape-on-call` gives a call argument.
+- The masked form (`| 1`) keeps its row: the kernel's real tag bits
+  would need the reader's mask seen through, which is the K6-adjacent
+  other half the note deferred.
+- The `inttoptr` reload side (`EM_TEXT_PRIV(m)`) still reports `W0001`
+  and the destroy path's free is not modeled — this PR only makes the
+  publish side honest.
+
 ### 2026-12-26 — K5's sixth PR: the loop-carried same-statement arms
 
 Mechanism 3, the loop-carried maybe-alloc. The witness was
