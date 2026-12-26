@@ -677,3 +677,38 @@ The E0007 remainder after this slice (nl3: 19): the
 (`rps_sock_flow_sysctl`, `rtnl_create_link`,
 `ptr_ring_resize_multiple_bh_noprof`). nlb adds `udp_tunnel_nic_alloc`,
 `fib_trie_unmerge`, `fib_create_info` (2 each).
+
+Part 12 — the tagged image (K5 slice 3, #21, 2026-12-26): the
+`store_rps_dev_flow_table_cnt` tail (net/core/net-sysfs.c:1151, 4
+rows) is measured clear. The function tags its allocation
+(`tag_ptr |= (ilog2(mask) + 1)`, an `or` on the `ptrtoint` image) and
+publishes through `xchg(&queue->rps_flow_table, tag_ptr)` — inline
+assembly on x86. Three links each broke #16's tagged-pointer publish:
+the tag `or` (derived when exactly one side carries provenance — the
+tag fits bits the allocation's alignment keeps zero, the RPS publish
+runtime-checks that and bails; two images or-ed mix pointers), the
+integer phis the tagged value rides (the `Phi` provenance arm dropped
+its `is_ptr` gate — an incoming without provenance contributes
+nothing, like a pointer phi's `null` arm), and the asm's integer
+operand (the Call case's capture branch reads it; a frees or moves
+rule still names a pointer). Measured vs #20: E0007 19→15 (nl3),
+25→21 (nlb), 83→83 (nfs3), 50→50 (ipr3) — exactly the four rows,
+adjudicated at source (the `xchg` publishes, the tag-misaligned arm
+`kvfree`s, the NULL arm skips), zero new rows. Honest boundary: the
+tag `or` has no size bound — a corpus that tags into bits the
+alignment does not keep zero would hand off a value no reader can
+un-tag, and would need the rules to carry an alignment fact instead.
+
+`rps_sock_flow_sysctl`'s one row (net/core/sysctl_net_core.c:215)
+stays: its publish is guarded by `tag_ptr != o_tag_ptr`, and the skip
+edge (a fresh tag equal to the previously-loaded one) cannot be
+excluded without allocation-freshness value reasoning — the same join
+`@asm_cmpxchg_maybe` pins for the pointer form. That row is the
+follow-up this mechanism leaves.
+
+The E0007 remainder after this slice (nl3: 15): the 2-row families
+(`em_meta_change`, `u32_change`, `ila_add_mapping`, `pktgen_add_device`,
+`bpf_convert_filter`, `br_vlan_add`) and the 1-row leftovers
+(`rps_sock_flow_sysctl`, `rtnl_create_link`,
+`ptr_ring_resize_multiple_bh_noprof`). nlb adds `udp_tunnel_nic_alloc`,
+`fib_trie_unmerge`, `fib_create_info` (2 each).
