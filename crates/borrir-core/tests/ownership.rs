@@ -680,3 +680,22 @@ fn w0001_deref_gate() {
         assert_eq!(diag.severity, expected, "{}", diag.function);
     }
 }
+
+#[test]
+fn walk_phi_facts() {
+    // The allocation's own null test decides the loop-carried `phi` that
+    // merges it with the list's initial NULL (`load_good_table`'s
+    // `db = n`, republished into the global in the second loop): the walk
+    // records the null test's NonZero decision for the `malloc` result on
+    // the only live arm, and the list `phi`'s backedge arm resolves
+    // through that recorded fact, so the second loop's exit — which would
+    // avoid the publish — contradicts it. The old walk refused to resolve
+    // a register arm ("names an unknown value"), so the exit stayed
+    // walkable and the row fired. The control drops the null test alone:
+    // with no recorded fact the walk cannot decide the list `phi`, and
+    // the row stays.
+    check_fixture(
+        include_str!("ir/walk-phi-facts.ll"),
+        &[("@loop_publish_untested", "E0007")],
+    );
+}

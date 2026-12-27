@@ -2594,39 +2594,22 @@ impl<'a> Analysis<'a> {
         // `phi`'s zero-ness as it crosses each edge — every incoming belongs to
         // one predecessor — so a hop onto an edge its arm cannot take describes
         // no concrete execution, the int image of the `null` decisions beside
-        // it. An incoming that is a register names an unknown value; the arm
-        // records nothing, and the un-refined walk stays.
-        let mut zero_phis: HashMap<&str, HashMap<&str, bool>> = HashMap::new();
-        let mut phis_in: HashMap<usize, Vec<&str>> = HashMap::new();
-        {
-            let mut incoming: Vec<(&str, usize, &[(String, String)])> = Vec::new();
-            for (bi, b) in self.func.blocks.iter().enumerate() {
-                for inst in &b.instructions {
-                    if let InstKind::Phi { incoming: arms, .. } = &inst.kind
-                        && let Some(r) = inst.result.as_deref()
-                    {
-                        incoming.push((r, bi, arms));
-                    }
-                }
-            }
-            for (r, bi, arms) in &incoming {
-                let per_label: HashMap<&str, bool> = arms
-                    .iter()
-                    .filter_map(|(v, label)| {
-                        let zero = if v == NULL_OPERAND {
-                            Some(true)
-                        } else {
-                            v.parse::<i64>().ok().map(|n| n == 0)
-                        };
-                        zero.map(|z| (label.as_str(), z))
-                    })
-                    .collect();
-                if !per_label.is_empty() {
-                    zero_phis.insert(r, per_label);
-                    phis_in.entry(*bi).or_default().push(r);
-                }
-            }
-        }
+        // it.
+        //
+        // `PTR_ERR_OR_ZERO` chains the same fact one link deeper
+        // (`ila_add_mapping`): the error code is the `phi` of
+        // `trunc(ptrtoint(p))` (the IS_ERR edge's `PTR_ERR`) and
+        // `select(p == null, 0, -17)` (the ok edge), so it is zero exactly
+        // when `p` is, and `p`'s own `phi` arms can be `null` (zero) or an
+        // `inttoptr` of a constant (`ERR_PTR(-ENOMEM)`, never zero). The arm
+        // resolution below follows all of it: literals, constant `inttoptr`
+        // images, a fact the walk already recorded for the arm's register (a
+        // `phi` forwarding another), a select that preserves a tested
+        // pointer's zero-ness, and `PTR_ERR` on the IS_ERR edge itself (a
+        // pointer at or above `-MAX_ERRNO` unsigned is a small negative, so
+        // neither it nor its integer image is ever zero).
+        let facts = self.zero_facts();
+
         // The branch conditions that test one of those `phi`s for zero.
         let zero_tests: HashMap<&str, (&str, bool)> = self
             .func
@@ -2668,6 +2651,7 @@ impl<'a> Analysis<'a> {
         // the sound NULL tests of the either-or's third arm (`kill_arms`).
         let mut kill_arms: HashMap<usize, (&Vec<String>, bool)> = HashMap::new();
         let mut zero_branch: HashMap<usize, (&str, bool)> = HashMap::new();
+        let mut is_err_branch: HashMap<usize, &str> = HashMap::new();
         let mut arms: HashMap<usize, (Option<(&str, bool)>, Vec<(usize, bool)>)> = HashMap::new();
         for e in &self.edges {
             let (Some(&from), Some(&to)) = (idx.get(e.from.as_str()), idx.get(e.to.as_str()))
@@ -2691,9 +2675,14 @@ impl<'a> Analysis<'a> {
             }
             if let Some(c) = cond
                 && let Some((src, inverted)) = zero_tests.get(c)
-                && zero_phis.contains_key(src)
+                && facts.phi_arms.contains_key(src)
             {
                 zero_branch.insert(from, (src, *inverted));
+            }
+            if let Some(c) = cond
+                && let Some(&p) = facts.is_err_cond.get(c)
+            {
+                is_err_branch.insert(from, p);
             }
             let cond = cond.and_then(|c| null_test.get(c).copied());
             let side = matches!(e.label.as_deref(), Some("true"));
@@ -2707,12 +2696,134 @@ impl<'a> Analysis<'a> {
             blocks,
             &arms,
             &kill_arms,
-            &zero_phis,
-            &phis_in,
+            &facts,
             &zero_branch,
+            &is_err_branch,
             &labels,
             rname,
         )
+    }
+
+    /// The `phi`-zero-ness facts the leak walks use: every `phi`'s arms per
+    /// predecessor label (so crossing an edge can resolve the arm it takes),
+    /// which constant literals those arms are, the `inttoptr` images of
+    /// constant integers, the `trunc`/`ptrtoint` chains a `PTR_ERR` lowers
+    /// to, the selects that preserve a NULL-tested pointer's zero-ness, and
+    /// the branch conditions that are an IS_ERR test of a `ptrtoint`'d
+    /// pointer. Built once per `covers_every_path` call.
+    fn zero_facts(&self) -> ZeroFacts<'_> {
+        let mut facts = ZeroFacts {
+            phi_arms: HashMap::new(),
+            literal_arms: HashMap::new(),
+            phis_in: HashMap::new(),
+            const_inttoptr: HashMap::new(),
+            trunc_of: HashMap::new(),
+            ptrtoint_of: HashMap::new(),
+            sel_preserve: HashMap::new(),
+            is_err_cond: HashMap::new(),
+        };
+        // The register each instruction defines, for the condition lookups.
+        let mut intcmp: HashMap<&str, (&str, &IntComparison)> = HashMap::new();
+        let mut ptrnull: HashMap<&str, (&str, bool)> = HashMap::new();
+        for (bi, b) in self.func.blocks.iter().enumerate() {
+            for inst in &b.instructions {
+                let Some(r) = inst.result.as_deref() else {
+                    continue;
+                };
+                match &inst.kind {
+                    InstKind::Phi { incoming: arms, .. } => {
+                        let per_label: HashMap<&str, bool> = arms
+                            .iter()
+                            .filter_map(|(v, label)| {
+                                let zero = if v == NULL_OPERAND {
+                                    Some(true)
+                                } else {
+                                    v.parse::<i64>().ok().map(|n| n == 0)
+                                };
+                                zero.map(|z| (label.as_str(), z))
+                            })
+                            .collect();
+                        if !per_label.is_empty() {
+                            facts.literal_arms.insert(r, per_label);
+                        }
+                        let by_pred: HashMap<&str, &str> =
+                            arms.iter().map(|(v, l)| (l.as_str(), v.as_str())).collect();
+                        facts.phi_arms.insert(r, by_pred);
+                        facts.phis_in.entry(bi).or_default().push(r);
+                    }
+                    InstKind::IntToPtr { src, .. } => {
+                        if let Ok(n) = src.parse::<i64>() {
+                            facts.const_inttoptr.insert(r, n == 0);
+                        }
+                    }
+                    InstKind::PtrToInt { src, bits, .. } => {
+                        if *bits == Some(64) {
+                            facts.ptrtoint_of.insert(r, src.as_str());
+                        }
+                    }
+                    InstKind::Other { opcode, operands } if opcode == "trunc" => {
+                        if let [one] = operands.as_slice()
+                            && one.starts_with('%')
+                        {
+                            facts.trunc_of.insert(r, one.as_str());
+                        }
+                    }
+                    InstKind::Select {
+                        cond,
+                        true_val,
+                        false_val,
+                        ..
+                    } => {
+                        // A select with literal arms picks between them by a
+                        // pointer's NULL-ness: its value is zero exactly when
+                        // the tested pointer is (or exactly when it is not).
+                        let lit = |v: &str| v.parse::<i64>().ok().map(|n| n != 0);
+                        if let (Some(t), Some(f)) = (lit(true_val), lit(false_val)) {
+                            let preserved = |eq_side_zero: bool| {
+                                // eq-true side is the pointer being NULL.
+                                (t == eq_side_zero && f != eq_side_zero).then(|| eq_side_zero)
+                            };
+                            if let Some(&(p, eq)) = ptrnull.get(cond.as_str()) {
+                                // select(p == null ? t : f) is zero iff p is
+                                // null exactly when the true arm is the
+                                // zero literal.
+                                if let Some(zero_when_null) = preserved(true) {
+                                    facts.sel_preserve.insert(r, (p, zero_when_null == eq));
+                                } else if let Some(zero_when_nonnull) = preserved(false) {
+                                    facts.sel_preserve.insert(r, (p, zero_when_nonnull == !eq));
+                                }
+                            }
+                        }
+                    }
+                    InstKind::IntCmp { src, comparison } => {
+                        intcmp.insert(r, (src.as_str(), comparison));
+                    }
+                    InstKind::PtrNullCmp { ptr, eq } => {
+                        ptrnull.insert(r, (ptr.as_str(), *eq));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // An IS_ERR test: `ptrtoint(p) >=u -MAX_ERRNO` (either operand order)
+        // is true exactly for the small negatives, so on its true edge `p` is
+        // never NULL and `PTR_ERR(p)` (the `trunc` of the same `ptrtoint`) is
+        // never zero. A threshold at or below -2^32 would let a 4GiB-multiple
+        // through the trunc, so only the small-negative window is recorded.
+        for (c, (src, cmp)) in intcmp {
+            if !matches!(cmp.predicate.as_str(), "uge" | "ugt") {
+                continue;
+            }
+            let Ok(k) = cmp.constant.parse::<i64>() else {
+                continue;
+            };
+            if k <= 0 && k > -(1i64 << 32) {
+                if let Some(&p) = facts.ptrtoint_of.get(src) {
+                    facts.is_err_cond.insert(c, p);
+                }
+            }
+        }
+        facts
     }
 
     fn return_views(
@@ -5085,6 +5196,42 @@ fn blocks_reachable_avoiding(start: usize, avoid: usize, succs: &[Vec<usize>]) -
 /// hands it off on the other arm — leaves no walkable leak path even when the
 /// plain CFG has one. The walk is budgeted; past the budget it reports
 /// reachable, so a row fires rather than being suppressed on a guess.
+/// The `phi`-zero-ness facts a leak walk resolves arms against: every
+/// `phi`'s arms per predecessor label, the constant-literal ones, the
+/// `inttoptr` images of constant integers, the `trunc`/`ptrtoint` chains
+/// `PTR_ERR` lowers to, the selects that preserve a NULL-tested pointer's
+/// zero-ness, and the branch conditions that are an IS_ERR test of a
+/// `ptrtoint`'d pointer (see `Checker::zero_facts`).
+/// A zero-ness fact the leak walk carries per register: plain zero /
+/// non-zero, or the IS_ERR edge's stronger claim that the value is a small
+/// negative (`PTR_ERR` of it is non-zero even through a `trunc`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum ZFact {
+    Zero,
+    NonZero,
+    ErrNonZero,
+}
+
+impl ZFact {
+    fn is_zero(self) -> bool {
+        matches!(self, ZFact::Zero)
+    }
+    fn from_bool(zero: bool) -> ZFact {
+        if zero { ZFact::Zero } else { ZFact::NonZero }
+    }
+}
+
+struct ZeroFacts<'a> {
+    phi_arms: HashMap<&'a str, HashMap<&'a str, &'a str>>,
+    literal_arms: HashMap<&'a str, HashMap<&'a str, bool>>,
+    phis_in: HashMap<usize, Vec<&'a str>>,
+    const_inttoptr: HashMap<&'a str, bool>,
+    trunc_of: HashMap<&'a str, &'a str>,
+    ptrtoint_of: HashMap<&'a str, &'a str>,
+    sel_preserve: HashMap<&'a str, (&'a str, bool)>,
+    is_err_cond: HashMap<&'a str, &'a str>,
+}
+
 fn reaches_avoiding_consistent(
     from: usize,
     via: usize,
@@ -5092,19 +5239,19 @@ fn reaches_avoiding_consistent(
     avoid: &BTreeSet<usize>,
     arms: &HashMap<usize, (Option<(&str, bool)>, Vec<(usize, bool)>)>,
     kill_arms: &HashMap<usize, (&Vec<String>, bool)>,
-    zero_phis: &HashMap<&str, HashMap<&str, bool>>,
-    phis_in: &HashMap<usize, Vec<&str>>,
+    facts: &ZeroFacts,
     zero_branch: &HashMap<usize, (&str, bool)>,
+    is_err_branch: &HashMap<usize, &str>,
     labels: &[&str],
     rname: &str,
 ) -> bool {
     if avoid.contains(&from) {
         return false;
     }
-    let mut visited: HashSet<(usize, BTreeMap<&str, bool>)> = HashSet::new();
-    let mut work = vec![(from, BTreeMap::<&str, bool>::new())];
+    let mut visited: HashSet<(usize, BTreeMap<&str, ZFact>)> = HashSet::new();
+    let mut work = vec![(from, BTreeMap::<&str, ZFact>::new(), vec![from])];
     let mut budget = 8192usize;
-    while let Some((bi, decisions)) = work.pop() {
+    while let Some((bi, decisions, path)) = work.pop() {
         // A merged view claims on every edge, so any arrival at `to` is its
         // path; an edge view claims only through `via`'s hop into `to`.
         if bi == to && via == to {
@@ -5132,7 +5279,7 @@ fn reaches_avoiding_consistent(
             if let Some((phi, inverted)) = zero_branch.get(&bi) {
                 let wants_zero = if *inverted { side } else { !side };
                 if let Some(&decided) = decisions.get(phi)
-                    && decided != wants_zero
+                    && decided.is_zero() != wants_zero
                 {
                     continue;
                 }
@@ -5144,7 +5291,7 @@ fn reaches_avoiding_consistent(
                 if let Some(&(ptr, eq)) = cond.as_ref() {
                     let is_null = if side { eq } else { !eq };
                     if let Some(&decided) = decisions.get(ptr)
-                        && decided != is_null
+                        && decided.is_zero() != is_null
                     {
                         return false;
                     }
@@ -5165,27 +5312,97 @@ fn reaches_avoiding_consistent(
                     continue;
                 }
                 match next.get(ptr) {
-                    Some(&decided) if decided != is_null => continue,
+                    Some(&decided) if decided.is_zero() != is_null => continue,
                     None => {
-                        next.insert(ptr, is_null);
+                        next.insert(ptr, ZFact::from_bool(is_null));
                     }
                     _ => {}
                 }
             }
-            // The constant-arms `phi`s defined in the block this hop enters
-            // take this hop's incoming value — record its zero-ness for the
-            // branches ahead. An incoming that is a register names an
-            // unknown value, and a fact from an earlier crossing goes stale.
-            if let Some(phis) = phis_in.get(&t) {
+            // The IS_ERR test's true edge: a pointer at or above
+            // `-MAX_ERRNO` unsigned is a small negative, never NULL, so the
+            // walk records the stronger fact — a path that already decided
+            // the pointer NULL describes no concrete execution on this edge.
+            if let Some(&p) = is_err_branch.get(&bi)
+                && side
+            {
+                if let Some(z) = decisions.get(p).copied()
+                    && z.is_zero()
+                {
+                    continue;
+                }
+                next.insert(p, ZFact::ErrNonZero);
+            }
+            // The `phi`s defined in the block this hop enters take this
+            // hop's incoming value — resolve its zero-ness for the branches
+            // ahead. A constant literal is known outright, and so is a
+            // constant `inttoptr` image (`ERR_PTR(-ENOMEM)` is never zero);
+            // a register the walk already decided carries that decision (a
+            // `phi` forwarding another); a select that preserves a tested
+            // pointer's zero-ness carries the pointer's; and on the IS_ERR
+            // edge `PTR_ERR(p)` itself is never zero. An arm that resolves
+            // to nothing names an unknown value, and a fact from an earlier
+            // crossing goes stale.
+            if let Some(phis) = facts.phis_in.get(&t) {
                 for phi in phis {
-                    if let Some(&z) = zero_phis[*phi].get(labels[bi]) {
-                        next.insert(phi, z);
-                    } else {
-                        next.remove(*phi);
+                    let z = facts
+                        .phi_arms
+                        .get(*phi)
+                        .and_then(|arms| arms.get(labels[bi]))
+                        .and_then(|v| {
+                            if *v == NULL_OPERAND {
+                                return Some(ZFact::Zero);
+                            }
+                            if let Ok(n) = v.parse::<i64>() {
+                                return Some(ZFact::from_bool(n == 0));
+                            }
+                            if let Some(&z) = facts.const_inttoptr.get(*v) {
+                                return Some(ZFact::from_bool(z));
+                            }
+                            if let Some(&z) = decisions.get(*v) {
+                                return Some(z);
+                            }
+                            // A select with literal arms is zero exactly when
+                            // its NULL-tested pointer is (or exactly when it
+                            // is not): the literal's own zero-ness carries.
+                            if let Some(&(p, preserve)) = facts.sel_preserve.get(*v) {
+                                let d = decisions.get(p).copied().or_else(|| {
+                                    facts.const_inttoptr.get(p).copied().map(ZFact::from_bool)
+                                });
+                                if let Some(z) = d {
+                                    return Some(ZFact::from_bool(if preserve {
+                                        z.is_zero()
+                                    } else {
+                                        !z.is_zero()
+                                    }));
+                                }
+                            }
+                            // `PTR_ERR(p)` (`trunc` of `ptrtoint`): the small
+                            // negatives survive the trunc, so the IS_ERR
+                            // edge's fact carries to the error code.
+                            if let Some(p) = facts
+                                .trunc_of
+                                .get(*v)
+                                .and_then(|r| facts.ptrtoint_of.get(r))
+                                && matches!(decisions.get(p), Some(ZFact::ErrNonZero))
+                            {
+                                return Some(ZFact::NonZero);
+                            }
+                            None
+                        });
+                    match z {
+                        Some(z) => {
+                            next.insert(phi, z);
+                        }
+                        None => {
+                            next.remove(*phi);
+                        }
                     }
                 }
             }
-            work.push((t, next));
+            let mut p2 = path.clone();
+            p2.push(t);
+            work.push((t, next, p2));
         }
     }
     false
