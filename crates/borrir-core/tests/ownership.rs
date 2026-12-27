@@ -682,6 +682,31 @@ fn w0001_deref_gate() {
 }
 
 #[test]
+fn callee_publish() {
+    // The publish through a callee. `br_vlan_add`'s pcpu stats are contained
+    // in the kzalloc'd vlan object, and the publish that hands the object
+    // over is inside the module-defined callee `__vlan_add`, whose store
+    // links the object into the tree — the caller only sees a borrow.
+    // `pktgen_add_device`'s flows are published the same way, one callee
+    // deeper (`add_dev_to_thread` -> `list_add_rcu` -> `__list_add_rcu`,
+    // only the last stores), so the summary `callee_publishes` is derived
+    // from the callee's IR and propagated transitively. The controls: a
+    // callee that only contains (its own stack, at any depth of chain) and
+    // an external callee that promises `nocapture` publish nothing — the
+    // object is genuinely the caller's to drop — and a publish of the
+    // child alone clears only the child's row.
+    check_fixture(
+        include_str!("ir/callee-publish.ll"),
+        &[
+            ("@contain_only", "E0007"),
+            ("@transitive_contain_only", "E0007"),
+            ("@publish_nocapture", "E0007"),
+            ("@child_published_parent_leaks", "E0007"),
+        ],
+    );
+}
+
+#[test]
 fn walk_phi_facts() {
     // The allocation's own null test decides the loop-carried `phi` that
     // merges it with the list's initial NULL (`load_good_table`'s

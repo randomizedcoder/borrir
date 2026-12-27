@@ -555,6 +555,358 @@ fn memory_access_values(
     seen
 }
 
+/// Which module-defined callees store a pointer parameter (or a field of
+/// it) into memory the callee does not own, per parameter index. Derived
+/// before any function is checked, so a caller may precede its callee in
+/// the module. The witnessed shapes: `__vlan_add(v, ...)` publishes `v`
+/// through the inlined rhashtable insert's `store volatile` of the
+/// `ptrtoint`/`inttoptr` image of `&v->vnode`, and `add_dev_to_thread(t,
+/// pkt_dev)` publishes `pkt_dev` through `list_add_rcu`'s store of
+/// `&pkt_dev->list` into `&t->if_list` — the caller hands the container to
+/// a callee that puts it somewhere the caller will never see again, so
+/// the call is the container's contents' hand-off, not a borrow.
+///
+/// A callee that frees the parameter (a frees rule on a parameter-derived
+/// argument in its body) does not publish it: the caller's frees rule and
+/// the either-or keep their meaning. The store must name the parameter
+/// through the `gep`/`bitcast`/round-trip-copy/`phi`/`select` chain, and
+/// the destination must bottom out somewhere other than the callee's own
+/// stack or its own allocations — a load, a global, another parameter's
+/// object, or an opaque call's result. A parameter published on only some
+/// of the callee's paths still publishes: the caller's over-approximation
+/// is the same one a manual `frees` rule makes (the escape arm of the
+/// either-or covers the paths the callee did not publish on only when the
+/// caller frees or the publish dominates; see the K5 notes).
+/// The pointer parameters a register ultimately names through the
+/// `gep`/`bitcast`/round-trip-copy chain, walking `phi` and `select` too,
+/// so a merge of two fields of the same parameter still names it.
+fn params_of<'x>(
+    reg: &'x str,
+    derived_from: &HashMap<&'x str, &'x str>,
+    copies: &HashMap<&'x str, &'x str>,
+    params: &HashMap<&'x str, usize>,
+    phi_arms: &HashMap<&'x str, Vec<&'x str>>,
+    seen: &mut HashSet<&'x str>,
+) -> HashSet<usize> {
+    if !seen.insert(reg) {
+        return HashSet::new();
+    }
+    if let Some(&idx) = params.get(reg) {
+        let mut one = HashSet::new();
+        one.insert(idx);
+        return one;
+    }
+    if let Some(&base) = derived_from.get(reg).or_else(|| copies.get(reg)) {
+        return params_of(base, derived_from, copies, params, phi_arms, seen);
+    }
+    if let Some(arms) = phi_arms.get(reg) {
+        return arms
+            .iter()
+            .flat_map(|a| params_of(a, derived_from, copies, params, phi_arms, seen))
+            .collect();
+    }
+    HashSet::new()
+}
+
+fn callee_publishes(
+    module: &Module,
+    callees: &HashMap<String, CalleeSummary>,
+) -> HashMap<String, BTreeSet<usize>> {
+    let mut out: HashMap<String, BTreeSet<usize>> = HashMap::new();
+    // Per function: name, the params it frees, its direct publish hits, and
+    // its module-defined calls with the params each argument names. The
+    // propagation pass below extends the hits through the calls.
+    let mut calls_by_fn: Vec<(
+        String,
+        HashSet<usize>,
+        BTreeSet<usize>,
+        Vec<(String, Vec<HashSet<usize>>)>,
+    )> = Vec::new();
+    for func in &module.functions {
+        if func.fn_attrs.unsafe_ok {
+            continue;
+        }
+        // The pointer parameters this summary can name, by register.
+        let mut params: HashMap<&str, usize> = HashMap::new();
+        for (idx, p) in func.params.iter().enumerate() {
+            if p.is_ptr && !p.attrs.readonly && !p.attrs.shared {
+                params.insert(p.name.as_str(), idx);
+            }
+        }
+        if params.is_empty() {
+            continue;
+        }
+        // The registers the callee owns: its allocas and its own
+        // allocation-call results. A store into one of those is a
+        // containment, not a publish.
+        let mut owned: HashSet<&str> = HashSet::new();
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            match (&inst.result, &inst.kind) {
+                (Some(res), InstKind::Alloca { .. }) => {
+                    owned.insert(res.as_str());
+                }
+                (
+                    Some(res),
+                    InstKind::Call {
+                        callee,
+                        ret_is_ptr,
+                        ret_attrs,
+                        attrs,
+                        ..
+                    },
+                ) => {
+                    let summary = callees.get(callee);
+                    let is_alloc = (*ret_is_ptr
+                        && (ret_attrs.allocs || ret_attrs.owned || ret_attrs.noalias))
+                        || attrs.allocs
+                        || attrs.owned
+                        || summary.map(|s| s.ret_is_alloc).unwrap_or(false);
+                    if is_alloc {
+                        owned.insert(res.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The address/alias chain: gep and bitcast bases, and the
+        // `inttoptr (ptrtoint %p)` round trips the checker follows.
+        let func = &mark_int_round_trips(func, &module.pointers);
+        let mut derived_from: HashMap<&str, &str> = HashMap::new();
+        let mut copies: HashMap<&str, &str> = HashMap::new();
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let Some(res) = inst.result.as_deref() else {
+                continue;
+            };
+            match &inst.kind {
+                InstKind::GetElementPtr { base, .. } => {
+                    derived_from.insert(res, base.as_str());
+                }
+                InstKind::BitCast {
+                    src,
+                    dst_is_ptr: true,
+                    ..
+                } => {
+                    derived_from.insert(res, src.as_str());
+                }
+                InstKind::IntToPtr {
+                    copy_of: Some(src), ..
+                } => {
+                    copies.insert(res, src.as_str());
+                }
+                _ => {}
+            }
+        }
+        let mut phi_arms: HashMap<&str, Vec<&str>> = HashMap::new();
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            match (&inst.result, &inst.kind) {
+                (Some(res), InstKind::Phi { incoming, .. }) => {
+                    phi_arms.insert(
+                        res.as_str(),
+                        incoming.iter().map(|(v, _)| v.as_str()).collect(),
+                    );
+                }
+                (
+                    Some(res),
+                    InstKind::Select {
+                        cond: _,
+                        true_val,
+                        false_val,
+                        ..
+                    },
+                ) => {
+                    phi_arms.insert(res.as_str(), vec![true_val.as_str(), false_val.as_str()]);
+                }
+                _ => {}
+            }
+        }
+        // A parameter this callee frees (a frees rule on a
+        // parameter-derived argument) is not one it publishes.
+        let mut freed: HashSet<usize> = HashSet::new();
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let InstKind::Call {
+                callee,
+                is_asm,
+                args,
+                attrs,
+                ..
+            } = &inst.kind
+            else {
+                continue;
+            };
+            let default_opts = CheckOptions::default();
+            let site = CallSite::new(callee, callees, *is_asm, attrs, &default_opts);
+            for (idx, arg) in args.iter().enumerate() {
+                if site.effect(idx, arg) != ArgEffect::Free || !arg.is_ptr {
+                    continue;
+                }
+                let mut seen = HashSet::new();
+                for p in params_of(
+                    &arg.value,
+                    &derived_from,
+                    &copies,
+                    &params,
+                    &phi_arms,
+                    &mut seen,
+                ) {
+                    freed.insert(p);
+                }
+            }
+        }
+        if freed.len() == params.len() {
+            continue;
+        }
+        // The publish: a store of a parameter-derived pointer into memory
+        // the callee does not own.
+        let mut hits: BTreeSet<usize> = BTreeSet::new();
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let InstKind::Store {
+                val,
+                val_is_ptr: true,
+                ptr,
+                ..
+            } = &inst.kind
+            else {
+                continue;
+            };
+            let mut seen = HashSet::new();
+            let named = params_of(val, &derived_from, &copies, &params, &phi_arms, &mut seen);
+            if named.is_empty() {
+                continue;
+            }
+            // Where the destination bottoms out. A chain through the
+            // callee's own stack or its own allocations is containment;
+            // anything else — a load, a global, another parameter's object,
+            // an opaque call's result — is memory the callee does not own.
+            let mut dest = ptr.as_str();
+            let foreign = loop {
+                if owned.contains(dest) {
+                    break false;
+                }
+                if let Some(&base) = derived_from.get(dest).or_else(|| copies.get(dest)) {
+                    dest = base;
+                    continue;
+                }
+                break true;
+            };
+            if foreign {
+                hits.extend(named);
+            }
+        }
+        // The publish through an external callee: the callee passes a
+        // parameter-derived pointer to a function whose body is not in the
+        // module — `add_dev_to_thread` hands `&pkt_dev->list` to
+        // `list_add_rcu`, whose definition is another translation unit's,
+        // and the store into `t->if_list` happens there. The caller already
+        // reads such a call as a possible capture (`may_capture`, the same
+        // opt-outs); the publish is that reading attributed to the callee,
+        // so the caller's hand-off of the container carries the
+        // container's contents.
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let InstKind::Call {
+                callee,
+                is_asm,
+                args,
+                attrs,
+                ..
+            } = &inst.kind
+            else {
+                continue;
+            };
+            if callees.get(callee).map(|s| s.has_body).unwrap_or(true) {
+                continue;
+            }
+            let default_opts = CheckOptions::default();
+            let site = CallSite::new(callee, callees, *is_asm, attrs, &default_opts);
+            for (idx, arg) in args.iter().enumerate() {
+                if !arg.is_ptr || !site.may_capture(idx, arg) {
+                    continue;
+                }
+                let mut seen = HashSet::new();
+                let named = params_of(
+                    &arg.value,
+                    &derived_from,
+                    &copies,
+                    &params,
+                    &phi_arms,
+                    &mut seen,
+                );
+                hits.extend(named);
+            }
+        }
+        // The module-defined calls that can carry a publish onward, with
+        // the params each argument names: `add_dev_to_thread` passes
+        // `pkt_dev` to `list_add_rcu`, which passes it to `__list_add_rcu`,
+        // whose store publishes it. The propagation pass below closes that
+        // chain.
+        let mut calls: Vec<(String, Vec<HashSet<usize>>)> = Vec::new();
+        for inst in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let InstKind::Call { callee, args, .. } = &inst.kind else {
+                continue;
+            };
+            if !callees.get(callee).map(|s| s.has_body).unwrap_or(false) {
+                continue;
+            }
+            let named: Vec<HashSet<usize>> = args
+                .iter()
+                .map(|arg| {
+                    let mut seen = HashSet::new();
+                    params_of(
+                        &arg.value,
+                        &derived_from,
+                        &copies,
+                        &params,
+                        &phi_arms,
+                        &mut seen,
+                    )
+                })
+                .collect();
+            calls.push((callee.clone(), named));
+        }
+        calls_by_fn.push((func.name.clone(), freed, hits, calls));
+    }
+    // The transitive publish: a function that passes a parameter-derived
+    // argument to a callee that publishes that parameter publishes it too.
+    // Iterated to a fixed point, so the chain `add_dev_to_thread` →
+    // `list_add_rcu` → `__list_add_rcu` marks the first as publishing even
+    // though only the last stores. The gain never includes a parameter
+    // this function frees, for the same reason the direct hits do not.
+    let index: HashMap<String, usize> = calls_by_fn
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _, _, _))| (name.clone(), i))
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..calls_by_fn.len() {
+            let mut gain: BTreeSet<usize> = BTreeSet::new();
+            for (callee, named) in &calls_by_fn[i].3 {
+                let Some(&j) = index.get(callee) else {
+                    continue;
+                };
+                let pubs = &calls_by_fn[j].2;
+                for (idx, nameds) in named.iter().enumerate() {
+                    if !nameds.is_empty() && pubs.contains(&idx) {
+                        gain.extend(nameds);
+                    }
+                }
+            }
+            gain.retain(|p| !calls_by_fn[i].1.contains(p));
+            let hits = &mut calls_by_fn[i].2;
+            if !gain.is_subset(hits) {
+                hits.extend(gain);
+                changed = true;
+            }
+        }
+    }
+    for (name, _, hits, _) in calls_by_fn {
+        if !hits.is_empty() {
+            out.insert(name, hits);
+        }
+    }
+    out
+}
+
 pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> CheckResult {
     let callees = build_callee_table(module);
     let globals: HashMap<String, bool> = module
@@ -567,6 +919,7 @@ pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> 
     let mut graphs = Vec::new();
     let mut instructions_checked = 0usize;
 
+    let publishes = callee_publishes(module, &callees);
     for func in &module.functions {
         instructions_checked += func
             .blocks
@@ -574,7 +927,8 @@ pub fn check_parsed_module(file: &str, module: &Module, opts: &CheckOptions) -> 
             .map(|b| b.instructions.len())
             .sum::<usize>();
         let func = &mark_int_round_trips(func, &module.pointers);
-        let (f_diags, f_graph) = Analysis::run(func, &callees, &globals, opts, &module.di_locs);
+        let (f_diags, f_graph) =
+            Analysis::run(func, &callees, &publishes, &globals, opts, &module.di_locs);
         diagnostics.extend(f_diags);
         graphs.push(f_graph);
     }
@@ -768,9 +1122,11 @@ fn block_node(blk: &BasicBlock, entry_state: Vec<String>, has_error: bool) -> Bl
 /// pointer roots and their provenance, the loans derived from them, and the converged ownership
 /// state at each block entry. Built in the order those facts depend on each other, then read by
 /// the rule pass and by the graph.
-struct Analysis<'a> {
+struct Analysis<'a, 'p> {
     func: &'a Function,
     callees: &'a HashMap<String, CalleeSummary>,
+    /// Module-defined callees that publish a pointer parameter; see `callee_publishes`.
+    publishes: &'p HashMap<String, BTreeSet<usize>>,
     roots: BTreeMap<String, RootInfo>,
     prov: HashMap<String, Provenance>,
     loans: BTreeMap<String, Loan>,
@@ -827,7 +1183,7 @@ struct Analysis<'a> {
     reexec_blocks: HashSet<usize>,
 }
 
-impl<'a> Analysis<'a> {
+impl<'a, 'p> Analysis<'a, 'p> {
     /// Check one function: build the facts, apply the rules at each instruction, and dismantle
     /// both into the diagnostics and the graph.
     ///
@@ -837,6 +1193,7 @@ impl<'a> Analysis<'a> {
     fn run(
         func: &'a Function,
         callees: &'a HashMap<String, CalleeSummary>,
+        publishes: &'p HashMap<String, BTreeSet<usize>>,
         globals: &HashMap<String, bool>,
         opts: &CheckOptions,
         di_locs: &HashMap<u32, DiLoc>,
@@ -845,7 +1202,15 @@ impl<'a> Analysis<'a> {
             return (Vec::new(), unchecked_graph(func));
         }
         let mut report = Report::default();
-        let analysis = Self::build(func, callees, globals, opts, &mut report, di_locs);
+        let analysis = Self::build(
+            func,
+            callees,
+            publishes,
+            globals,
+            opts,
+            &mut report,
+            di_locs,
+        );
         analysis.check(opts, &mut report);
         analysis.into_graph(report)
     }
@@ -855,6 +1220,7 @@ impl<'a> Analysis<'a> {
     fn build(
         func: &'a Function,
         callees: &'a HashMap<String, CalleeSummary>,
+        publishes: &'p HashMap<String, BTreeSet<usize>>,
         globals: &HashMap<String, bool>,
         opts: &CheckOptions,
         report: &mut Report,
@@ -1912,6 +2278,7 @@ impl<'a> Analysis<'a> {
                 region_handoff: &region_handoff,
                 realloc_links: &realloc_links,
                 callees,
+                publishes,
                 opts,
                 escape_sites: &fixpoint_sites,
                 free_sites: &fixpoint_free_sites,
@@ -1965,6 +2332,7 @@ impl<'a> Analysis<'a> {
         Self {
             func,
             callees,
+            publishes,
             roots,
             prov,
             loans: loans_by_reg,
@@ -2009,6 +2377,7 @@ impl<'a> Analysis<'a> {
             region_handoff: &self.region_handoff,
             realloc_links: &self.realloc_links,
             callees: self.callees,
+            publishes: self.publishes,
             opts,
             escape_sites: &self.escape_sites,
             free_sites: &self.free_sites,
@@ -2973,6 +3342,10 @@ struct Transfer<'a> {
     region_handoff: &'a HashMap<(usize, usize), Vec<&'a str>>,
     realloc_links: &'a HashMap<String, String>,
     callees: &'a HashMap<String, CalleeSummary>,
+    /// Module-defined callees that store a pointer parameter (or a field of
+    /// it) into memory the callee does not own, keyed by callee name and
+    /// parameter index; see `callee_publishes`.
+    publishes: &'a HashMap<String, BTreeSet<usize>>,
     opts: &'a CheckOptions,
     /// Where `escape` handed roots off, keyed by root. The fixpoint gets a
     /// throwaway cell (its states are intermediate); `check` sweeps the
@@ -3075,6 +3448,17 @@ impl Transfer<'_> {
                         if self.opts.escape_on_call && site.may_capture(idx, arg) {
                             self.escape(&arg.value, false, pos, state);
                         }
+                        // An integer image of a pointer the callee publishes hands
+                        // the underlying allocation off the same way the pointer
+                        // argument above does (the summary resolves the image back
+                        // to the parameter it names).
+                        if self
+                            .publishes
+                            .get(callee.as_str())
+                            .is_some_and(|idxs| idxs.contains(&idx))
+                        {
+                            self.escape(&arg.value, true, pos, state);
+                        }
                         continue;
                     }
                     let update = match site.effect(idx, arg) {
@@ -3087,6 +3471,24 @@ impl Transfer<'_> {
                             by: callee.clone(),
                         },
                         ArgEffect::Read | ArgEffect::Write => {
+                            // A module-defined callee that stores a pointer parameter somewhere the
+                            // caller can see publishes the argument: `__vlan_add(v, ...)` links `v`
+                            // into the tree, and `add_dev_to_thread(t, pkt_dev)` links `pkt_dev`
+                            // into the thread's list. The store is witnessed in the callee's IR
+                            // (see `callee_publishes`), so this is not the `escape_on_call`
+                            // approximation of an unknown callee: the publish hands the argument
+                            // and everything it holds off here, and a parameter published on only
+                            // some of the callee's paths still publishes — the caller's
+                            // over-approximation reads like a manual `frees` rule, and the
+                            // either-or refinement covers the paths that do not.
+                            if self
+                                .publishes
+                                .get(callee.as_str())
+                                .is_some_and(|idxs| idxs.contains(&idx))
+                            {
+                                self.escape(&arg.value, true, pos, state);
+                                continue;
+                            }
                             // A borrow that the callee may keep is a hand-off when the
                             // caller asked for that reading of a capturing call.
                             if self.opts.escape_on_call && site.may_capture(idx, arg) {
@@ -3256,7 +3658,16 @@ impl Transfer<'_> {
                 .collect();
             for child in held {
                 state.insert(child.clone(), OwnState::Escaped);
-                work.push(child);
+                work.push(child.clone());
+                // The publish block is these contents' hand-off block too
+                // (`covers_every_path` reads it): the child went where the
+                // parent went, on this path and every path through the
+                // store.
+                self.escape_sites
+                    .borrow_mut()
+                    .entry(child)
+                    .or_default()
+                    .insert(pos.0);
             }
         }
     }
