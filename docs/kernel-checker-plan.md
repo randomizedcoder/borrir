@@ -417,6 +417,28 @@ so the cascade also runs through a root handed off before. Measured vs
 two rows, adjudicated at source (the publish carries `n->pf`, the
 errout path frees it, or the NULL arm never allocated), zero new rows.
 
+Mechanism 14 (`kernel-walk-phi-facts`, #24), the sixth triage slice:
+`load_good_table`'s one row (iproute2's nstat) — the leak walk has to
+refute the second loop's exit (`%.1 == null`) on the paths that never
+entered the publish block, and the exit's test is on a phi whose entry
+arm is the list phi and whose backedge arm is the allocation register
+`%50`. The walk used to refuse a register arm outright ("an incoming
+that is a register names an unknown value; the arm records nothing"),
+so the exit stayed walkable and the row fired. The arm resolution now
+follows the facts the walk already records per path — the allocation's
+own null test records `%50` NonZero on the only live arm, so crossing
+the store's backedge records the list phi NonZero and the exit that
+avoids the publish contradicts it. The same resolution follows constant
+literals, the `inttoptr` images of constant errors (`ERR_PTR(-ENOMEM)`
+is never zero), the selects that preserve a NULL-tested pointer's
+zero-ness, and `PTR_ERR` on the IS_ERR edge (`ila_add_mapping`'s
+`PTR_ERR_OR_ZERO` lowering). Those facts stay inside the walk. Measured
+vs #23: E0007 nl3 11→11, nlb 17→17, nfs3 83→83, ipr3 50→49 — exactly
+the one row, adjudicated at source (the second loop republishes every
+node into `kern_db`, or the allocation never happened), zero new rows.
+The surviving `ila_add_mapping` rows are the lookup's non-insert arm,
+which no fact refutes.
+
 Original text below.
 
 The postfilter's `_e0005` refutes two shapes of "stack pointer escapes via
