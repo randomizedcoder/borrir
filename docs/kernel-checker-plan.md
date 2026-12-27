@@ -439,6 +439,35 @@ node into `kern_db`, or the allocation never happened), zero new rows.
 The surviving `ila_add_mapping` rows are the lookup's non-insert arm,
 which no fact refutes.
 
+Mechanism 15 (`kernel-callee-publishes`, #25), the seventh triage
+slice: `br_vlan_add`'s two rows — the publish that hands the vlan
+object over is inside the module-defined callee `__vlan_add` (the
+inlined rhashtable insert's `store volatile`), and the caller only
+sees a borrow; `pktgen_add_device` has the same shape one callee
+deeper (`add_dev_to_thread` → `list_add_rcu` → `__list_add_rcu`), and
+`nfsd4_insert_layout` publishes through `list_add_tail` the same way.
+The `callee_publishes` summary is derived from the module before any
+function is checked, so a caller may precede its callee: a callee
+publishes a pointer parameter when its body stores a parameter-derived
+pointer (the `gep`/`bitcast`/round-trip-copy/`phi`/`select` chain) into
+memory it does not own — a store into its own stack or its own
+allocations is containment, and a parameter the callee frees (a frees
+rule on a parameter-derived argument) is not one it publishes. The
+publish is transitive through module-defined callees to a fixed point,
+and a call to a callee with no body in the module publishes the same
+way a capture does (`may_capture`'s opt-outs, `nocapture` included). At
+the call, a published parameter is a hand-off of the argument and
+everything it holds — a parameter published on only some of the
+callee's paths still publishes, and the either-or refinement covers the
+paths that do not. Measured vs #24: E0007 nl3 11→7, nlb 17→13, nfs3
+83→81, ipr3 49→49 — exactly those six allocations (the net corpus's
+four rows and NFS's two), adjudicated at source, zero new rows. Three
+more witnesses publish in the summary but keep their rows —
+`cache_do_upcall` (`list_add_tail`), `fib_trie_unmerge`
+(`fib_insert_alias`) and `fib_create_info` (`free_fib_info` →
+`call_rcu_hurry`, transitively): the map is right, the E0007 walk
+survives those hand-offs anyway, recorded as leads for the next slice.
+
 Original text below.
 
 The postfilter's `_e0005` refutes two shapes of "stack pointer escapes via
